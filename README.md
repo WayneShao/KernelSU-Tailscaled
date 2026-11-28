@@ -156,13 +156,23 @@ npm run typecheck
 npm test
 npm run build
 cd ..
-sh scripts/build-release.sh --use-existing-binaries --output dist
+sh scripts/build-release.sh --output dist
 ```
 
 Run process/lifecycle behavior tests on Linux or WSL; Windows-only unit tests skip
 those tests. Packages normalize LF, ordering, timestamps and executable modes.
 Binary payload manifests and architecture-specific installed-bundle manifests are
 verified independently. CI rebuilds all ZIPs twice and compares their bytes.
+
+Packaging fetches the exact upstream archives and helper binaries pinned in
+`files/binaries.json`, verifies their SHA-256 checksums, and caches them in the
+ignored `.binary-cache/` directory. Extracted payloads are also checked against
+`files/manifest.sha256`. Release ZIPs include the binaries for offline installation;
+executables are not stored in Git. After one successful build, use `--offline`
+to rebuild from the verified cache without network access (`--use-existing-binaries`
+is an alias). `--cache-dir PATH` selects another cache directory.
+See [binary dependencies](docs/distribution/binary-dependencies.md) for provenance,
+updating pins, and cache troubleshooting.
 
 Feature branches build artifacts without publishing. `v2.*-*` tags publish as
 prereleases; stable tags additionally require `STABLE_RELEASE_APPROVED=true` and

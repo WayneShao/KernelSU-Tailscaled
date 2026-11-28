@@ -2,8 +2,12 @@
 import argparse
 import hashlib
 import re
+import sys
+import tarfile
 import zipfile
 from pathlib import Path, PurePosixPath
+
+from binary_dependencies import binary_payloads
 
 
 ROOT_FILES = (
@@ -39,7 +43,11 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Build deterministic KernelSU-Tailscaled ZIP files")
     parser.add_argument("--source", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("--output", type=Path, default=Path("dist"))
-    parser.add_argument("--use-existing-binaries", action="store_true")
+    parser.add_argument("--cache-dir", type=Path, help="Download cache (default: SOURCE/.binary-cache)")
+    parser.add_argument(
+        "--offline", "--use-existing-binaries", action="store_true",
+        help="Use only cached, checksum-verified dependencies; do not download",
+    )
     return parser.parse_args()
 
 
@@ -91,7 +99,7 @@ def common_entries(source: Path) -> dict[str, bytes]:
     return entries
 
 
-def payload_entries(source: Path, architectures: tuple[str, ...]) -> dict[str, bytes]:
+def payload_entries(binaries: dict[str, bytes], architectures: tuple[str, ...]) -> dict[str, bytes]:
     names = ["files/VERSION.txt"]
     for arch in architectures:
         names.extend(
@@ -101,17 +109,7 @@ def payload_entries(source: Path, architectures: tuple[str, ...]) -> dict[str, b
                 f"files/hev-socks5-tunnel-linux-{arch}",
             )
         )
-    payloads: dict[str, bytes] = {}
-    for name in names:
-        path = source / name
-        if path.is_symlink():
-            raise ValueError(f"symbolic link is not allowed: {path}")
-        if not path.is_file():
-            if name.startswith("files/hev-socks5-tunnel-"):
-                continue
-            raise FileNotFoundError(f"missing release payload: {name}")
-        payloads[name] = normalized_bytes(path, name)
-    return payloads
+    return {name: binaries[name] for name in names}
 
 
 def manifest(payloads: dict[str, bytes]) -> bytes:
@@ -131,11 +129,12 @@ def write_archive(path: Path, entries: dict[str, bytes]) -> None:
             archive.writestr(info, entries[name], compresslevel=9)
 
 
-def build(source: Path, output: Path) -> list[Path]:
+def build(source: Path, output: Path, cache: Path | None = None, offline: bool = False) -> list[Path]:
     source = source.resolve()
-    output.mkdir(parents=True, exist_ok=True)
     version = module_version(source)
     common = common_entries(source)
+    binaries = binary_payloads(source, cache if cache is not None else source / ".binary-cache", offline)
+    output.mkdir(parents=True, exist_ok=True)
     variants = (
         ("all", ARCHITECTURES, f"KernelSU-Tailscaled-v{version}.zip"),
         ("arm", ("arm",), f"KernelSU-Tailscaled-arm-v{version}.zip"),
@@ -143,7 +142,7 @@ def build(source: Path, output: Path) -> list[Path]:
     )
     results = []
     for _, architectures, filename in variants:
-        payloads = payload_entries(source, architectures)
+        payloads = payload_entries(binaries, architectures)
         for arch in architectures:
             installed = {name: data for name, data in common.items() if not name.startswith("META-INF/") and name != "customize.sh"}
             installed["engine-version"] = payloads["files/VERSION.txt"]
@@ -162,9 +161,13 @@ def build(source: Path, output: Path) -> list[Path]:
 
 def main() -> int:
     args = parse_args()
-    for archive in build(args.source, args.output):
-        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-        print(f"{digest}  {archive}")
+    try:
+        for archive in build(args.source, args.output, args.cache_dir, args.offline):
+            digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+            print(f"{digest}  {archive}")
+    except (OSError, ValueError, KeyError, tarfile.TarError) as error:
+        print(f"ERROR: {error}", file=sys.stderr)
+        return 1
     return 0
 
 
