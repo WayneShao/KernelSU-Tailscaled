@@ -133,6 +133,138 @@ class RuntimeBehaviorTests(unittest.TestCase):
         self.assertEqual(status['lifecycle'], 'disabled')
         self.assertEqual(status['components']['daemon'], 'stopped')
 
+    def test_config_cache_invalidates_after_failed_reload(self):
+        # A failed reload must not let a restored file reuse partially parsed values.
+        original = self.config
+        (self.root / 'original.conf').write_text(original)
+        result = self.common('''
+          load_config || exit 1
+          is_android_runtime() { echo probe >> "$FIXTURE_ROOT/probes"; return 1; }
+          load_config || exit 2
+          [ ! -e "$FIXTURE_ROOT/probes" ] || exit 3
+          printf 'MODE=userspace\nUNKNOWN=bad\n' > "$CONFIG_DIR/module.conf"
+          load_config && exit 4
+          cp "$FIXTURE_ROOT/original.conf" "$CONFIG_DIR/module.conf"
+          load_config || exit 5
+          [ "$MODE" = native ] && [ -e "$FIXTURE_ROOT/probes" ]
+        ''')
+        self.assertEqual(0, result.returncode, result.stderr)
+
+    def test_failed_config_reload_preserves_values_and_omitted_defaults(self):
+        original = self.config.replace('MODE=native\n', '').replace('CONTROL_PROXY=\n', '')
+        (self.root / 'original.conf').write_text(original)
+        for shell in ['/bin/sh', shutil.which('mksh'), shutil.which('busybox')]:
+            if not shell:
+                continue
+            with self.subTest(shell=shell):
+                self.set_config(original)
+                command = [shell, 'ash'] if Path(shell).name == 'busybox' else [shell]
+                result = subprocess.run(command + ['-c', '''
+                  . "$BUNDLE_DIR/tailscale/scripts/common.sh"
+                  is_android_runtime() { return 0; }
+                  load_config || exit 1
+                  printf 'MODE=userspace\nCONTROL_PROXY=http://127.0.0.1:9999\nUNKNOWN=bad\n' > "$CONFIG_DIR/module.conf"
+                  load_config && exit 2
+                  [ "$MODE" = native ] && [ -z "$CONTROL_PROXY" ] || exit 3
+                  [ "$TS_FORCE_LINUX_BIND_TO_DEVICE" = true ] || exit 4
+                  cp "$FIXTURE_ROOT/original.conf" "$CONFIG_DIR/module.conf"
+                  load_config || exit 5
+                  [ "$MODE" = native ] && [ -z "$CONTROL_PROXY" ] || exit 6
+                  printf 'MODE=userspace\nCONTROL_PROXY=http://127.0.0.1:9999\n' > "$CONFIG_DIR/module.conf"
+                  load_config || exit 7
+                  [ "$MODE" = userspace ] && [ -z "${TS_FORCE_LINUX_BIND_TO_DEVICE:-}" ] || exit 8
+                  cp "$FIXTURE_ROOT/original.conf" "$CONFIG_DIR/module.conf"
+                  load_config || exit 9
+                  [ "$MODE" = native ] && [ -z "$CONTROL_PROXY" ]
+                '''], env=self.env, capture_output=True, text=True, timeout=10)
+                self.assertEqual(0, result.returncode, result.stderr)
+
+    def test_cached_liveness_revalidates_changed_records_and_keeps_stop_strict(self):
+        self.start()
+        result = self.common('''
+          cached_owned_alive "$DAEMON_PID" "$TAILSCALED_BIN" "--socket=$SOCKET_FILE" '' || exit 1
+          cache=$OWNED_SNAPSHOT
+          pid_matches() { return 1; }
+          cached_owned_alive "$DAEMON_PID" "$TAILSCALED_BIN" "--socket=$SOCKET_FILE" "$cache" || exit 2
+          owned_alive "$DAEMON_PID" "$TAILSCALED_BIN" "--socket=$SOCKET_FILE" && exit 3
+          # A syntactically valid but changed record must trigger full revalidation.
+          sed -i '3s|.*|/different-executable|' "$DAEMON_PID"
+          cached_owned_alive "$DAEMON_PID" "$TAILSCALED_BIN" "--socket=$SOCKET_FILE" "$cache" && exit 4
+          exit 0
+        ''')
+        self.assertEqual(0, result.returncode, result.stderr)
+        # Restore the record so tearDown can stop the fixture without ambiguity.
+        pid = int((self.state / 'run/tailscaled.pid').read_text().splitlines()[0])
+        result = self.common(f'write_pid "$DAEMON_PID" {pid} "$TAILSCALED_BIN" "--socket=$SOCKET_FILE"')
+        self.assertEqual(0, result.returncode, result.stderr)
+
+    def test_process_starttime_handles_parentheses_and_rejects_zombies(self):
+        import sys
+        proc = subprocess.Popen(
+            [sys.executable, '-c', 'import ctypes, time; '
+             'ctypes.CDLL(None).prctl(15, b"name ) with )"); '
+             'print("ready", flush=True); time.sleep(30)'],
+            stdout=subprocess.PIPE, text=True,
+        )
+        try:
+            self.assertEqual('ready\n', proc.stdout.readline())
+            expected = Path(f'/proc/{proc.pid}/stat').read_text().rsplit(') ', 1)[1].split()[19]
+            result = self.common(f'process_starttime {proc.pid}')
+            self.assertEqual(0, result.returncode, result.stderr)
+            self.assertEqual(expected, result.stdout.strip())
+            proc.terminate()
+            deadline = time.monotonic() + 3
+            while Path(f'/proc/{proc.pid}/stat').read_text().rsplit(') ', 1)[1].split()[0] != 'Z':
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.01)
+            self.assertNotEqual(0, self.common(f'process_starttime {proc.pid}').returncode)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+            proc.stdout.close()
+
+    def test_idle_supervisor_skips_repeated_summary_work_and_directory_writes(self):
+        scripts = self.bundle / 'scripts'
+        scripts.mkdir()
+        (scripts / 'status-summary.sh').write_text('#!/bin/sh\necho summary >> "$FIXTURE_ROOT/summaries"\n')
+        (scripts / 'hot-finalize.sh').write_text('#!/bin/sh\necho finalize >> "$FIXTURE_ROOT/finalizations"\n')
+        self.start()
+        deadline = time.monotonic() + 3
+        while not (self.root / 'summaries').exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue((self.root / 'summaries').exists())
+        # Startup permission/lock setup has completed. Record persistent changes.
+        time.sleep(0.3)
+        before = {path: path.stat().st_ctime_ns for path in
+                  [self.state, self.state / 'run', self.state / 'logs', self.state / 'config',
+                   self.state / 'run/control.lock']}
+        time.sleep(2.2)
+        self.assertEqual(['summary'], (self.root / 'summaries').read_text().splitlines())
+        self.assertFalse((self.root / 'finalizations').exists())
+        self.assertEqual(before, {path: path.stat().st_ctime_ns for path in before})
+        (self.mod / 'update').touch()
+        deadline = time.monotonic() + 3
+        while not (self.root / 'finalizations').exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue((self.root / 'finalizations').exists())
+        time.sleep(1.2)
+        self.assertEqual(['finalize'], (self.root / 'finalizations').read_text().splitlines())
+
+    def test_manager_disable_is_detected_without_restarting_on_enable(self):
+        self.start()
+        (self.mod / 'disable').touch()
+        deadline = time.monotonic() + 6
+        while self.status()['components']['supervisor'] == 'running' and time.monotonic() < deadline:
+            time.sleep(0.1)
+        status = self.status()
+        self.assertEqual('disabled', status['lifecycle'])
+        self.assertTrue(all(value == 'stopped' for value in status['components'].values()))
+        self.assertEqual('disabled', (self.state / 'run/lifecycle').read_text().strip())
+        (self.mod / 'disable').unlink()
+        time.sleep(1.2)
+        self.assertEqual('stopped', self.status()['components']['daemon'])
+
     def test_in_progress_migration_blocks_start_and_is_visible(self):
         (self.state / 'migration.pending').mkdir()
         (self.state / 'tailscaled.state').write_text('IMPORTED')
@@ -185,6 +317,61 @@ class RuntimeBehaviorTests(unittest.TestCase):
         finally:
             proc.terminate()
             proc.wait()
+
+    def check_hung_argument_reader(self, shell):
+        self.start()
+        busybox = self.bin / 'reader-busybox'
+        busybox.write_text(
+            '#!/bin/sh\n'
+            'if [ "$1" = awk ] && [ "$3" = "$BUNDLE_DIR/tailscale/scripts/process-args.awk" ]; then\n'
+            '  echo $$ > "$FIXTURE_ROOT/argument-reader.pid"\n'
+            '  exec sleep 30\n'
+            'fi\n'
+            f'exec "{shutil.which("busybox")}" "$@"\n'
+        )
+        busybox.chmod(0o755)
+        env = dict(self.env, KST_BUSYBOX=str(busybox))
+        command = '. "$BUNDLE_DIR/tailscale/scripts/common.sh"; with_control_lock stop_owned "$DAEMON_PID" "$TAILSCALED_BIN" "--socket=$SOCKET_FILE"'
+        started = time.monotonic()
+        check = subprocess.Popen([shell, '-c', command], env=env, text=True,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            record = self.root / 'argument-reader.pid'
+            deadline = time.monotonic() + 3
+            while not record.exists() and check.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(record.exists())
+            reader = int(record.read_text())
+            self.assertFalse(Path(f'/proc/{reader}/fd/9').exists())
+            stdout, stderr = check.communicate(timeout=4)
+            self.assertNotEqual(0, check.returncode, stdout + stderr)
+            self.assertLess(time.monotonic() - started, 4)
+            # Ambiguous live identity must not be killed or lose its ownership record.
+            self.assertTrue((self.state / 'run/tailscaled.pid').exists())
+            self.assertEqual('running', self.status()['components']['daemon'])
+            self.assertEqual(0, self.common('with_control_lock true').returncode)
+        finally:
+            if check.poll() is None:
+                check.kill()
+                check.communicate()
+
+    @unittest.skipUnless(shutil.which('busybox'), 'BusyBox required')
+    def test_hung_argument_reader_drops_lock_and_stop_returns_failure(self):
+        self.check_hung_argument_reader('/bin/sh')
+
+    @unittest.skipUnless(shutil.which('busybox') and shutil.which('mksh'), 'BusyBox and mksh required')
+    def test_mksh_hung_argument_reader_drops_lock_and_stop_returns_failure(self):
+        self.check_hung_argument_reader(shutil.which('mksh'))
+
+    def test_stop_does_not_call_path_tr_for_process_arguments(self):
+        self.start()
+        # A PATH-selected Toybox tr must never be used on the daemon's cmdline.
+        tr = self.bin / 'tr'
+        tr.write_text('#!/bin/sh\necho used > "$FIXTURE_ROOT/unexpected-tr"\nexit 99\n')
+        tr.chmod(0o755)
+        stopped = self.run_command('stop')
+        self.assertEqual(0, stopped.returncode, stopped.stdout + stopped.stderr)
+        self.assertFalse((self.root / 'unexpected-tr').exists())
 
     def test_unverified_live_daemon_preserves_socket_and_blocks_restart(self):
         self.assertEqual(self.run_command('start').returncode, 0)
@@ -267,6 +454,234 @@ class RuntimeBehaviorTests(unittest.TestCase):
             except OSError:
                 pass
         self.assertEqual(holders, [supervisor])
+
+    def test_background_processes_survive_callers_process_group_termination(self):
+        ready = self.root / 'caller-ready'
+        caller = subprocess.Popen(
+            ['/bin/sh', '-c', '"$KST_SHELL" "$1" start || exit; : > "$2"; sleep 30',
+             'test-caller', str(self.service), str(ready)],
+            env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, start_new_session=True,
+        )
+        try:
+            deadline = time.monotonic() + 10
+            while not ready.exists() and caller.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(ready.exists(), 'Caller failed to start runtime')
+            for name in ['supervisor', 'tailscaled', 'web', 'tailscaled-log', 'web-log']:
+                pid = int((self.state / 'run' / f'{name}.pid').read_text().splitlines()[0])
+                self.assertEqual(pid, os.getsid(pid), name)
+                self.assertEqual(pid, os.getpgid(pid), name)
+                self.assertNotEqual(caller.pid, os.getsid(pid), name)
+                self.assertFalse(Path(f'/proc/{pid}/fd/9').exists(), name)
+            os.killpg(caller.pid, signal.SIGKILL)
+            caller.wait(timeout=3)
+            status = self.status()
+            for name in ['supervisor', 'daemon', 'web']:
+                self.assertEqual('running', status['components'][name], name)
+        finally:
+            if caller.poll() is None:
+                os.killpg(caller.pid, signal.SIGKILL)
+                caller.wait(timeout=3)
+
+    def test_forking_setsid_reports_actual_owned_pids(self):
+        # Some setsid implementations fork when invoked as a group leader.
+        wrapper = self.bin / 'setsid'
+        wrapper.write_text('#!/usr/bin/env python3\nimport subprocess, sys\n'
+                           'subprocess.Popen(sys.argv[1:], start_new_session=True)\n')
+        wrapper.chmod(0o755)
+        self.start()
+        status = self.status()
+        for name in ['supervisor', 'daemon', 'web']:
+            self.assertEqual('running', status['components'][name], name)
+        for name in ['supervisor', 'tailscaled', 'web']:
+            pid = int((self.state / 'run' / f'{name}.pid').read_text().splitlines()[0])
+            self.assertEqual(pid, os.getsid(pid), name)
+        self.assertEqual(0, self.run_command('stop').returncode)
+        self.assertEqual('stopped', self.status()['components']['daemon'])
+
+    def test_timed_out_launch_cannot_start_after_stop_or_replacement(self):
+        launcher = self.scripts / 'tailscale-launch'
+        launcher.write_text(launcher.read_text().replace(
+            'escape_app_cgroups "$$"', '''
+if [ "$name" = tailscaled ] && [ -f "$FIXTURE_ROOT/delay-launch" ]; then
+  rm -f "$FIXTURE_ROOT/delay-launch"
+  sleep 3
+fi
+escape_app_cgroups "$$"'''))
+        (self.root / 'delay-launch').touch()
+        env = dict(self.env, KST_START_TIMEOUT='2')
+        result = self.run_command('start', env=env)
+        self.assertNotEqual(0, result.returncode)
+        self.assertFalse((self.root / 'delay-launch').exists(), 'Timeout must reach the delayed daemon')
+        self.assertEqual(0, self.run_command('stop').returncode)
+        self.assertFalse((self.state / 'run/tailscaled.pid').exists())
+        self.start()
+        pid = (self.state / 'run/tailscaled.pid').read_text()
+        time.sleep(3.2)
+        self.assertEqual(1, len((self.root / 'starts').read_text().splitlines()))
+        self.assertEqual(pid, (self.state / 'run/tailscaled.pid').read_text())
+        self.assertEqual(0, self.run_command('stop').returncode)
+        self.assertFalse((self.state / 'run/tailscaled.sock').exists())
+
+    def test_supervisor_launch_timeout_rolls_back_started_components(self):
+        launcher = self.scripts / 'tailscale-launch'
+        launcher.write_text(launcher.read_text().replace(
+            'escape_app_cgroups "$$"', 'if [ "$name" = supervisor ]; then sleep 3; fi\nescape_app_cgroups "$$"'))
+        result = self.run_command('start', env=dict(self.env, KST_START_TIMEOUT='2'))
+        self.assertNotEqual(0, result.returncode)
+        time.sleep(3.2)
+        status = self.status()
+        self.assertEqual('failed', status['lifecycle'])
+        for name in ['supervisor', 'daemon', 'web']:
+            self.assertEqual('stopped', status['components'][name], name)
+        self.assertEqual([], list((self.state / 'run').glob('*.launch*')))
+
+    def test_late_setsid_child_cannot_join_a_new_launch_attempt(self):
+        (self.root / 'delayed-launch.py').write_text('''import os, subprocess, sys, time
+from pathlib import Path
+root = Path(os.environ['FIXTURE_ROOT'])
+deadline = time.monotonic() + 10
+while not (root / 'release-launch').exists():
+    if time.monotonic() >= deadline:
+        sys.exit(1)
+    time.sleep(0.01)
+result = subprocess.run(sys.argv[1:])
+(root / 'late-finished').touch()
+sys.exit(result.returncode)
+''')
+        wrapper = self.bin / 'setsid'
+        wrapper.write_text('''#!/usr/bin/env python3
+import os, subprocess, sys
+from pathlib import Path
+root = Path(os.environ['FIXTURE_ROOT'])
+marker = root / 'delay-launch'
+command = sys.argv[1:]
+if 'tailscaled' in command and marker.exists():
+    marker.unlink()
+    command = [sys.executable, str(root / 'delayed-launch.py'), *command]
+subprocess.Popen(command, start_new_session=True)
+''')
+        wrapper.chmod(0o755)
+        (self.root / 'delay-launch').touch()
+        result = self.run_command('start', env=dict(self.env, KST_START_TIMEOUT='2'))
+        self.assertNotEqual(0, result.returncode)
+        self.assertFalse((self.root / 'delay-launch').exists(), 'Timeout must reach the delayed daemon')
+        self.assertEqual(0, self.run_command('stop').returncode)
+        self.start()
+        (self.root / 'release-launch').touch()
+        deadline = time.monotonic() + 5
+        while not (self.root / 'late-finished').exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue((self.root / 'late-finished').exists())
+        self.assertEqual(1, len((self.root / 'starts').read_text().splitlines()))
+        self.assertEqual([], list((self.state / 'run').glob('*.launch*')))
+
+    def test_accepted_but_stalled_exec_is_cancelled(self):
+        launcher = self.scripts / 'tailscale-launch'
+        launcher.write_text(launcher.read_text().replace(
+            'case "$mode" in', 'if [ "$name" = tailscaled ]; then sleep 3; fi\ncase "$mode" in'))
+        result = self.run_command('start')
+        self.assertNotEqual(0, result.returncode)
+        self.assertEqual(0, self.run_command('stop').returncode)
+        time.sleep(3.2)
+        self.assertFalse((self.root / 'starts').exists())
+        self.assertEqual([], list((self.state / 'run').glob('*.launch*')))
+
+    def test_stop_cancels_launch_after_controller_is_killed(self):
+        launcher = self.scripts / 'tailscale-launch'
+        launcher.write_text(launcher.read_text().replace('case "$mode" in', '''
+if [ "$name" = tailscaled ]; then
+  : > "$FIXTURE_ROOT/accepted"
+  sleep 3
+fi
+case "$mode" in'''))
+        caller = subprocess.Popen(['/bin/sh', str(self.service), 'start'], env=self.env,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                  start_new_session=True)
+        try:
+            deadline = time.monotonic() + 5
+            while not (self.root / 'accepted').exists() and time.monotonic() < deadline:
+                self.assertIsNone(caller.poll(), 'Controller exited before launcher acceptance')
+                time.sleep(0.01)
+            self.assertTrue((self.root / 'accepted').exists())
+            os.killpg(caller.pid, signal.SIGKILL)
+            caller.wait(timeout=3)
+            self.assertEqual(0, self.run_command('stop').returncode)
+            time.sleep(3.2)
+            self.assertFalse((self.root / 'starts').exists())
+            self.assertEqual([], list((self.state / 'run').glob('*.launch*')))
+        finally:
+            if caller.poll() is None:
+                os.killpg(caller.pid, signal.SIGKILL)
+                caller.wait(timeout=3)
+
+    def test_pending_launch_cancellation_rejects_reused_pid(self):
+        sleeper = subprocess.Popen(['sleep', '30'])
+        try:
+            handoff = self.state / 'run/tailscaled.launch.stale'
+            handoff.mkdir()
+            (handoff / 'owner').write_text(f'{sleeper.pid}\n1\n')
+            result = self.run_command('stop')
+            self.assertEqual(0, result.returncode, result.stderr)
+            self.assertIsNone(sleeper.poll())
+            self.assertFalse(handoff.exists())
+        finally:
+            sleeper.terminate()
+            sleeper.wait(timeout=3)
+
+    def test_pending_launch_retains_ownership_if_cancellation_fails(self):
+        sleeper = subprocess.Popen(['sleep', '30'])
+        try:
+            result = self.common(f'''
+              handoff="$RUN_DIR/tailscaled.launch.blocked"
+              mkdir "$handoff"
+              printf '%s\\n' {sleeper.pid} "$(process_starttime {sleeper.pid})" > "$handoff/owner"
+              kill() {{ return 1; }}
+              cancel_background "$handoff" && exit 1
+              [ -f "$handoff/owner" ] && [ -f "$handoff/cancelled" ]
+            ''')
+            self.assertEqual(0, result.returncode, result.stderr)
+            self.assertIsNone(sleeper.poll())
+        finally:
+            sleeper.terminate()
+            sleeper.wait(timeout=3)
+
+    @unittest.skipUnless(shutil.which('busybox'), 'Install BusyBox for its setsid launcher')
+    def test_busybox_setsid_detaches_runtime_and_restarted_web(self):
+        self.env['KST_BUSYBOX'] = shutil.which('busybox')
+        self.start()
+        self.assertEqual(0, self.run_command('web-restart').returncode)
+        for name in ['supervisor', 'tailscaled', 'web', 'tailscaled-log', 'web-log']:
+            pid = int((self.state / 'run' / f'{name}.pid').read_text().splitlines()[0])
+            self.assertEqual(pid, os.getsid(pid), name)
+            self.assertEqual(pid, os.getpgid(pid), name)
+
+    def test_unavailable_setsid_logs_warning_and_still_starts(self):
+        launcher = self.scripts / 'tailscale-launch'
+        # Exercise the missing-utility branch without removing host utilities.
+        launcher.write_text(launcher.read_text().replace(
+            'elif command -v setsid >/dev/null 2>&1; then', 'elif false; then'))
+        self.env['KST_BUSYBOX'] = str(self.bin / 'missing-busybox')
+        self.start()
+        self.assertEqual('running', self.status()['components']['supervisor'])
+        self.assertIn('setsid unavailable', (self.state / 'logs/supervisor.log').read_text())
+
+    def test_launch_preserves_environment_and_records_context(self):
+        inherited = {key: '/data/user/0/test.manager/cache' for key in
+                     ['HOME', 'TMPDIR', 'TEMP', 'TMP', 'XDG_CACHE_HOME']}
+        self.env.update(inherited)
+        self.start()
+        for name in ['supervisor', 'tailscaled', 'web']:
+            pid = int((self.state / 'run' / f'{name}.pid').read_text().splitlines()[0])
+            environment = dict(item.split(b'=', 1) for item in
+                               Path(f'/proc/{pid}/environ').read_bytes().split(b'\0') if b'=' in item)
+            for key, value in inherited.items():
+                self.assertEqual(value.encode(), environment[key.encode()])
+        log = (self.state / 'logs/supervisor.log').read_text()
+        for name in ['supervisor', 'tailscaled', 'web']:
+            self.assertIn(f'Launch {name} pid=', log)
+        self.assertIn('cgroups=', log)
 
     def test_orphaned_supervisor_pass_cannot_stop_new_runtime(self):
         import fcntl

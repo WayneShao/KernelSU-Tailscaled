@@ -48,9 +48,9 @@ runtime_start() {
   "$KST_SHELL" "$TUNNEL_SCRIPT" start 9>&9 || log WARN 'Data-plane helper startup failed'
   "$KST_SHELL" "$WEB_SCRIPT" start 9>&9 || log WARN 'Official web panel startup failed'
   if ! supervisor_health; then
-    (exec 9>&- 8>&-; unset KST_LOCK_HELD; trap '' HUP; exec "$KST_SHELL" "$SUPERVISOR_SCRIPT") </dev/null >/dev/null 2>&1 &
-    local pid=$!
-    if ! write_pid "$SUPERVISOR_PID" "$pid" "$SUPERVISOR_SCRIPT"; then
+    if ! spawn_background supervisor quiet /dev/null "$KST_SHELL" "$SUPERVISOR_SCRIPT" ||
+      ! record_background "$LAUNCHED_HANDOFF" "$SUPERVISOR_PID" "$SUPERVISOR_SCRIPT"; then
+      runtime_stop >/dev/null
       set_lifecycle failed
       echo 'Supervisor startup failed' >&2
       return 1

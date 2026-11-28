@@ -23,9 +23,11 @@ external Tailscale admin panel is authenticated.
 
 Updates use a temporary file and atomic replacement. Description refresh is
 best effort and must never prevent daemon startup, stopping, recovery, or
-module installation. Events that may refresh it are install completion,
-service state transitions, supervisor health transitions, and explicit status
-refreshes. Repeated identical summaries are not rewritten.
+module installation. Events that may refresh it are service control actions,
+supervisor recovery/stop transitions, and a periodic refresh at most once per
+minute. Read-only controller actions do not refresh it. Repeated identical
+summaries are compared before creating any temporary file and are not rewritten.
+The displayed time is the last summary change, not a liveness heartbeat.
 
 ## WebUI Controls
 

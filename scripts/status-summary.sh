@@ -4,12 +4,24 @@
 MODDIR=${MODDIR:-/data/adb/modules/kernelsu-tailscaled}
 TS_DIR=${TS_DIR:-/data/adb/kernelsu-tailscaled}
 KST_STAGED_DIR=${KST_STAGED_DIR:-/data/adb/modules_update/kernelsu-tailscaled}
-SUMMARY_BASE=${SUMMARY_BASE:-Tailscale service with KernelSU WebUI}
+KST_BUSYBOX=${KST_BUSYBOX:-/data/adb/ksu/bin/busybox}
 
 summary_file() {
   file=$1
   [ -f "$file" ] || return 0
   description=$2
+  # The timestamp describes the last semantic change, not a polling heartbeat.
+  # Compare before creating a temporary file so unchanged status causes no write.
+  previous=
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in description=*) previous=${line#description=}; break ;; esac
+  done < "$file"
+  case "$previous" in
+    # Quote the literal pipe inside the pattern: mksh otherwise treats it as
+    # an alternative and strips only the timestamp, leaving "| " behind.
+    \[??:??\ \|\ *) [ "${previous#*' | '}" != "$description" ] || return 0 ;;
+  esac
+  description="[$(date '+%H:%M') | $description"
   temporary="$file.tmp.$$"
   awk -v description="$description" '
     /^description=/ { print "description=" description; found=1; next }
@@ -43,7 +55,13 @@ esac
 ip='not ready'
 cli="$ENGINE_DIR/bin/tailscale"
 if [ -x "$cli" ]; then
-  candidate=$($cli --socket="$TS_DIR/run/tailscaled.sock" ip -4 2>/dev/null | head -n 1)
+  if [ -x "$KST_BUSYBOX" ]; then
+    candidate=$("$KST_BUSYBOX" timeout -s KILL "${KST_CLI_TIMEOUT:-3}" "$cli" --socket="$TS_DIR/run/tailscaled.sock" ip -4 2>/dev/null) || candidate=
+  else
+    candidate=$(timeout -s KILL "${KST_CLI_TIMEOUT:-3}" "$cli" --socket="$TS_DIR/run/tailscaled.sock" ip -4 2>/dev/null) || candidate=
+  fi
+  candidate=${candidate%%'
+'*}
   case "$candidate" in [0-9]*.[0-9]*.[0-9]*.[0-9]*) ip=$candidate ;; esac
 fi
 ui='UI unavailable'
@@ -53,5 +71,5 @@ if [ -f "$KST_STAGED_DIR/module.prop" ]; then
   staged=$(sed -n 's/^version=//p' "$KST_STAGED_DIR/module.prop" 2>/dev/null | head -n 1)
   [ -n "$staged" ] && pending=" | update pending reboot: $staged"
 fi
-summary="[$(date '+%H:%M') | $state] Tailscale($(sanitize "$version")) | $(sanitize "$ip") | $ui$pending"
+summary="$state] Tailscale($(sanitize "$version")) | $(sanitize "$ip") | $ui$pending"
 summary_file "$MODDIR/module.prop" "$summary"

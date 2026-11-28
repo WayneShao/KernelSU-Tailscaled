@@ -1,0 +1,47 @@
+#!/system/bin/sh
+SCRIPT_DIR=${0%/*}
+. "$SCRIPT_DIR/common.sh"
+. "$SCRIPT_DIR/process-context.sh"
+exec 9>&- 8>&-
+unset KST_LOCK_HELD
+trap '' HUP
+
+if [ "$1" != --session ]; then
+  if [ -x "$KST_BUSYBOX" ] && "$KST_BUSYBOX" --list | grep -qx setsid; then
+    exec "$KST_BUSYBOX" setsid "$KST_SHELL" "$0" --session "$@"
+  elif command -v setsid >/dev/null 2>&1; then
+    exec setsid "$KST_SHELL" "$0" --session "$@"
+  fi
+  log WARN 'setsid unavailable; starting with inherited session'
+else
+  shift
+fi
+
+name=$1
+mode=$2
+stream=$3
+handoff=$4
+shift 4
+# Handoff: owner -> ready -> accepted -> recorded PID; cancellable until recorded.
+# Publish ownership before potentially slow context inspection. A cancelled
+# attempt never recreates its directory, even when setsid starts it much later.
+[ -d "$handoff" ] || exit 1
+start=$(process_starttime "$$") || exit 1
+printf '%s\n' "$$" "$start" > "$handoff/owner.new" || exit 1
+mv -f "$handoff/owner.new" "$handoff/owner" || exit 1
+escape_app_cgroups "$$"
+log_process_context "$name" "$$"
+: > "$handoff/ready" || exit 1
+deadline=$(($(date +%s) + KST_START_TIMEOUT))
+while :; do
+  [ -d "$handoff" ] && [ ! -f "$handoff/cancelled" ] || exit 1
+  [ -f "$handoff/accepted" ] && break
+  [ "$(date +%s)" -lt "$deadline" ] || exit 1
+  sleep 0.05
+done
+case "$mode" in
+  input) exec "$@" < "$stream" ;;
+  output) exec "$@" > "$stream" 2>&1 ;;
+  quiet) exec "$@" ;;
+  *) exit 2 ;;
+esac

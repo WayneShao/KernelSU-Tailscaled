@@ -101,6 +101,9 @@ downgrades. Failed activation can automatically restore a prior generation only
 when its engine version is identical; arbitrary state-format rollback is not
 promised. Generations are retained for diagnosis, not automatically pruned.
 
+Background services use separate sessions and leave manager-specific cgroups
+where permitted. Launch and cgroup warnings appear in `logs/supervisor.log`.
+
 `config/module.conf` is parsed as data, never sourced as shell code:
 
 ```ini
@@ -114,6 +117,15 @@ DEVICE_HOSTNAME=
 SUPERVISOR_INTERVAL=5
 RESTART_BACKOFF_MAX=60
 ```
+
+The supervisor checks process liveness every `SUPERVISOR_INTERVAL` seconds.
+Unchanged checks avoid control locks, CLI queries, and metadata writes. The
+module-list description refreshes on control/recovery events and once a minute;
+its timestamp changes only when the summary changes. WebUI reads live status.
+
+Disabling the module stops the runtime. After re-enabling the manager switch,
+use WebUI Restart to start it again; an enabled module starts automatically at
+boot. The manager Action button toggles the module and runtime together.
 
 Native mode is explicit. Userspace mode requires the bundled helper and is never
 silently selected after an interface failure. An optional loopback HTTP/SOCKS5
