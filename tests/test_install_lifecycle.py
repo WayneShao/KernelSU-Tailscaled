@@ -90,6 +90,19 @@ class InstallLifecycleTests(unittest.TestCase):
     def active(self):
         return (self.state / "current").resolve()
 
+    def test_read_only_actions_do_not_refresh_module_description(self):
+        (self.module / 'scripts/status-summary.sh').write_text(
+            '#!/bin/sh\necho summary >> "$TS_DIR/summaries"\n')
+        self.manifest(self.module)
+        self.run_control('boot')
+        summaries = self.state / 'summaries'
+        summaries.unlink()
+        for action in ['status-json', 'logs', 'diagnostics', 'engine-status']:
+            self.run_control(action)
+        self.assertFalse(summaries.exists())
+        self.run_control('stop')
+        self.assertTrue(summaries.exists())
+
     def legacy_identity(self):
         self.legacy.mkdir()
         (self.legacy / "tailscaled.state").write_text('{"fixture":"identity"}\n')

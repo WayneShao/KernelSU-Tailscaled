@@ -1,4 +1,5 @@
 #!/system/bin/sh
+# shellcheck disable=SC3043
 SCRIPT_DIR=${0%/*}
 . "$SCRIPT_DIR/common.sh"
 ensure_dirs || exit 1
@@ -9,6 +10,26 @@ flock_command -n 8 || exit 0
 # Component teardown belongs to the controller, including when it holds FD 9.
 trap 'exit 0' TERM INT HUP
 supervisor_owner=$$
+daemon_cache=
+web_cache=
+tunnel_cache=
+
+healthy_processes() {
+  local owner wanted
+  IFS= read -r owner < "$SUPERVISOR_PID" 2>/dev/null || return 1
+  [ "$owner" = "$supervisor_owner" ] || return 1
+  module_disabled && return 1
+  IFS= read -r wanted < "$RUN_DIR/wanted" 2>/dev/null || return 1
+  [ "$wanted" = 1 ] || return 1
+  cached_owned_alive "$DAEMON_PID" "$TAILSCALED_BIN" "--socket=$SOCKET_FILE" "$daemon_cache" || return 1
+  daemon_cache=$OWNED_SNAPSHOT
+  cached_owned_alive "$WEB_PID" "$TAILSCALE_BIN" "--socket=$SOCKET_FILE" "$web_cache" || return 1
+  web_cache=$OWNED_SNAPSHOT
+  if [ "$MODE" = userspace ]; then
+    cached_owned_alive "$TUNNEL_PID" "$TUNNEL_BIN" '' "$tunnel_cache" || return 1
+    tunnel_cache=$OWNED_SNAPSHOT
+  fi
+}
 
 reconcile() {
   # A blocked subshell may outlive the supervisor stopped during an upgrade.
@@ -17,6 +38,7 @@ reconcile() {
     "$KST_SHELL" "$WEB_SCRIPT" stop 9>&9 || return 1
     "$KST_SHELL" "$TUNNEL_SCRIPT" stop 9>&9 || return 1
     "$KST_SHELL" "$DAEMON_SCRIPT" stop 9>&9 || return 1
+    if module_disabled; then set_lifecycle disabled; else set_lifecycle stopped; fi
     return 10
   fi
   if ! load_config; then set_lifecycle failed; log ERROR "$CONFIG_ERROR"; return 1; fi
@@ -43,27 +65,47 @@ reconcile() {
 }
 
 backoff=1
-healthy_since=$(date +%s)
-load_config || true
+next_summary=0
+next_finalize=0
+healthy_since=0
 while :; do
-  with_control_lock reconcile
-  result=$?
-  sh "$BUNDLE_DIR/scripts/hot-finalize.sh" >/dev/null 2>&1 || true
-  sh "$BUNDLE_DIR/scripts/status-summary.sh" >/dev/null 2>&1 || true
+  if load_config && healthy_processes; then
+    result=11
+  else
+    with_control_lock reconcile
+    result=$?
+    daemon_cache=; web_cache=; tunnel_cache=
+    next_summary=0
+  fi
+  # /proc/uptime is monotonic and needs no date subprocess on healthy passes.
+  IFS=' ' read -r uptime ignored < /proc/uptime
+  now=${uptime%%.*}
+  if [ "$now" -ge "$next_finalize" ] && [ -f "$MODDIR/update" ]; then
+    bounded 15 sh "$BUNDLE_DIR/scripts/hot-finalize.sh" >/dev/null 2>&1 || true
+    next_finalize=$((now + 60))
+  fi
+  if [ "$result" != 11 ] || [ "$now" -ge "$next_summary" ]; then
+    bounded 5 sh "$BUNDLE_DIR/scripts/status-summary.sh" >/dev/null 2>&1 || true
+    next_summary=$((now + 60))
+    # Periodically revalidate cmdline/exe even when a PID has not changed.
+    daemon_cache=; web_cache=; tunnel_cache=
+  fi
   case "$result" in
     10) exit 0 ;;
     11)
-      now=$(date +%s)
-      if [ $((now - healthy_since)) -ge 60 ]; then backoff=1; rm -f "$RUN_DIR/recovery-failure"; fi
+      if [ $((now - healthy_since)) -ge 60 ]; then
+        backoff=1
+        [ ! -f "$RUN_DIR/recovery-failure" ] || rm -f "$RUN_DIR/recovery-failure"
+      fi
       sleep "$SUPERVISOR_INTERVAL" 8>&- ;;
     0)
-      healthy_since=$(date +%s)
+      healthy_since=$now
       rm -f "$RUN_DIR/recovery-failure"
       sleep "$backoff" 8>&-
       backoff=$((backoff * 2))
       [ "$backoff" -le "$RESTART_BACKOFF_MAX" ] || backoff=$RESTART_BACKOFF_MAX ;;
     *)
-      healthy_since=$(date +%s)
+      healthy_since=$now
       printf 'process-recovery-failed\n' > "$RUN_DIR/recovery-failure"
       log WARN "Runtime recovery failed; retry in ${backoff}s"
       sleep "$backoff" 8>&-

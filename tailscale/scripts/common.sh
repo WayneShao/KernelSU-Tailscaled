@@ -19,6 +19,7 @@ TAILSCALED_BIN="$BIN_DIR/tailscaled"
 TUNNEL_BIN="$BUNDLE_DIR/bin/hev-socks5-tunnel"
 SCRIPT_DIR="$BUNDLE_DIR/tailscale/scripts"
 SUPERVISOR_SCRIPT="$SCRIPT_DIR/tailscale-supervisor"
+LAUNCH_SCRIPT="$SCRIPT_DIR/tailscale-launch"
 DAEMON_SCRIPT="$SCRIPT_DIR/tailscale-daemon"
 WEB_SCRIPT="$SCRIPT_DIR/tailscale-web"
 TUNNEL_SCRIPT="$SCRIPT_DIR/tailscale-tunnel"
@@ -45,6 +46,8 @@ CONTROL_PROXY=
 DEVICE_HOSTNAME=
 SUPERVISOR_INTERVAL=5
 RESTART_BACKOFF_MAX=60
+LOADED_CONFIG=
+LOADED_CONFIG_TEXT=
 
 ensure_dirs() {
   mkdir -p "$TS_DIR" "$RUN_DIR" "$LOG_DIR" "$CONFIG_DIR" || return 1
@@ -107,11 +110,13 @@ valid_loopback() {
   case "$1" in 127.0.0.1:*) valid_number "${1##*:}" 1 65535 ;; *) return 1 ;; esac
 }
 
-load_config() {
-  local config="$CONFIG_DIR/module.conf" line key value
-  CONFIG_ERROR=
-  [ -f "$config" ] || config="$BUNDLE_DIR/tailscale/config/module.conf"
-  [ -f "$config" ] || { CONFIG_ERROR='Configuration file is missing'; return 1; }
+parse_config() {
+  # Function-local values keep a failed reload from changing the live settings.
+  # Every snapshot starts from defaults, including keys omitted by the file.
+  local MODE=native TUN_NAME=tailscale0 TAILSCALE_PORT=41641
+  local WEB_LISTEN=127.0.0.1:8088 SOCKS_LISTEN=127.0.0.1:1055
+  local CONTROL_PROXY='' DEVICE_HOSTNAME='' SUPERVISOR_INTERVAL=5 RESTART_BACKOFF_MAX=60
+  local line key value
   while IFS= read -r line || [ -n "$line" ]; do
     case "$line" in '' | \#*) continue ;; *=*) ;; *) CONFIG_ERROR='Malformed configuration line'; return 1 ;; esac
     key=${line%%=*}
@@ -134,13 +139,53 @@ load_config() {
       RESTART_BACKOFF_MAX) valid_number "$value" 1 300 || { CONFIG_ERROR='Invalid RESTART_BACKOFF_MAX'; return 1; }; RESTART_BACKOFF_MAX=$value ;;
       *) CONFIG_ERROR='Unknown configuration key'; return 1 ;;
     esac
+  done <<EOF
+$1
+EOF
+  CONFIG_VALUES="$MODE
+$TUN_NAME
+$TAILSCALE_PORT
+$WEB_LISTEN
+$SOCKS_LISTEN
+$CONTROL_PROXY
+$DEVICE_HOSTNAME
+$SUPERVISOR_INTERVAL
+$RESTART_BACKOFF_MAX"
+}
+
+load_config() {
+  local config="$CONFIG_DIR/module.conf" line content=
+  CONFIG_ERROR=
+  [ -f "$config" ] || config="$BUNDLE_DIR/tailscale/config/module.conf"
+  [ -f "$config" ] || { CONFIG_ERROR='Configuration file is missing'; return 1; }
+  # Compare the small file using shell builtins. Unchanged supervisor passes
+  # need neither validation subprocesses nor another Android getprop call.
+  while IFS= read -r line || [ -n "$line" ]; do
+    content="$content$line
+"
   done < "$config"
+  [ "$LOADED_CONFIG" != "$config" ] || [ "$LOADED_CONFIG_TEXT" != "$content" ] || return 0
+  LOADED_CONFIG=
+  LOADED_CONFIG_TEXT=
+  parse_config "$content" || return 1
+  {
+    IFS= read -r MODE; IFS= read -r TUN_NAME; IFS= read -r TAILSCALE_PORT
+    IFS= read -r WEB_LISTEN; IFS= read -r SOCKS_LISTEN; IFS= read -r CONTROL_PROXY
+    IFS= read -r DEVICE_HOSTNAME; IFS= read -r SUPERVISOR_INTERVAL; IFS= read -r RESTART_BACKOFF_MAX
+  } <<EOF
+$CONFIG_VALUES
+EOF
+  unset CONFIG_VALUES
   # Official Linux binaries otherwise mark sockets into main, which Android
   # commonly leaves without a default route. Let upstream discover and bind
   # the actual outbound interface rather than copying Android routes.
   if [ "$MODE" = native ] && is_android_runtime; then
     export TS_FORCE_LINUX_BIND_TO_DEVICE=true
+  else
+    unset TS_FORCE_LINUX_BIND_TO_DEVICE
   fi
+  LOADED_CONFIG=$config
+  LOADED_CONFIG_TEXT=$content
   return 0
 }
 
@@ -157,34 +202,65 @@ log() {
 read_pid() {
   local pid
   [ -r "$1" ] || return 1
-  pid=$(sed -n '1p' "$1")
+  IFS= read -r pid < "$1" || return 1
   case "$pid" in '' | *[!0-9]*) return 1 ;; esac
   [ "$pid" -gt 1 ] || return 1
   printf '%s\n' "$pid"
 }
 
-process_starttime() {
-  # comm may contain spaces or parentheses; starttime is field 20 after it.
-  # shellcheck disable=SC2016
-  sed 's/^.*) //' "/proc/$1/stat" 2>/dev/null | awk_command '$1 != "Z" {print $20}'
+read_process_starttime() {
+  local stat rest state skip start
+  PROCESS_STARTTIME=
+  IFS= read -r stat < "/proc/$1/stat" 2>/dev/null || return 1
+  # comm may contain spaces or parentheses; strip through the last closing ).
+  rest=${stat##*) }
+  [ "$rest" != "$stat" ] || return 1
+  read -r state skip skip skip skip skip skip skip skip skip skip skip skip skip skip skip skip skip skip start skip <<EOF
+$rest
+EOF
+  case "$state" in Z|X) return 1 ;; esac
+  case "$start" in ''|*[!0-9]*) return 1 ;; esac
+  PROCESS_STARTTIME=$start
 }
 
+process_starttime() { read_process_starttime "$1" && printf '%s\n' "$PROCESS_STARTTIME"; }
+
+process_arguments() (
+  # Toybox tr can spin on a read error when the process exits mid-read. Use
+  # one bounded reader instead of an unbounded tr/grep pipeline. The reader
+  # also drops the controller's locks before inspecting procfs.
+  exec 9>&- 8>&-
+  unset KST_LOCK_HELD
+  KST_PROCESS_IDENTITY=$2
+  KST_PROCESS_ARGUMENT=$3
+  export KST_PROCESS_IDENTITY KST_PROCESS_ARGUMENT
+  if [ -x "$KST_BUSYBOX" ]; then
+    bounded 1 "$KST_BUSYBOX" awk -f "$SCRIPT_DIR/process-args.awk" "/proc/$1/cmdline"
+  else
+    bounded 1 awk -f "$SCRIPT_DIR/process-args.awk" "/proc/$1/cmdline"
+  fi
+)
+
 pid_matches() {
-  local pid="$1" expected="$2" required_arg="${3:-}" start="${4:-}" executable="${5:-}"
+  local pid="$1" expected="$2" required_arg="${3:-}" start="${4:-}" executable="${5:-}" current arguments
   case "$pid" in '' | *[!0-9]*) return 1 ;; esac
   [ -r "/proc/$pid/cmdline" ] || return 1
-  [ -n "$(process_starttime "$pid")" ] || return 1
-  if [ -n "$start" ]; then [ "$(process_starttime "$pid")" = "$start" ] || return 1; fi
+  current=$(process_starttime "$pid") || return 1
+  if [ -n "$start" ]; then [ "$current" = "$start" ] || return 1; fi
   if [ -n "$executable" ]; then [ "$(readlink "/proc/$pid/exe")" = "$executable" ] || return 1; fi
-  tr '\000' '\n' < "/proc/$pid/cmdline" | grep -Fqx -- "$expected" || {
-    [ "$(readlink "/proc/$pid/exe" 2>/dev/null)" = "$(readlink -f "$expected")" ] || return 1
-  }
-  if [ -n "$required_arg" ]; then tr '\000' '\n' < "/proc/$pid/cmdline" | grep -Fqx -- "$required_arg" || return 1; fi
+  arguments=$(process_arguments "$pid" "$expected" "$required_arg" 2>/dev/null) || return 1
+  case "$arguments" in
+    '1 1') ;;
+    '0 1') [ "$(readlink "/proc/$pid/exe" 2>/dev/null)" = "$(readlink -f "$expected")" ] || return 1 ;;
+    *) return 1 ;;
+  esac
+  # Do not accept a process that vanished or changed identity during the read.
+  [ "$(process_starttime "$pid")" = "$current" ]
 }
 
 write_pid() {
-  local pid_file="$1" pid="$2" expected="$3" required_arg="${4:-}" start executable count=0
-  while ! pid_matches "$pid" "$expected" "$required_arg"; do
+  local pid_file="$1" pid="$2" expected="$3" required_arg="${4:-}" original_start="${5:-}" start executable count=0
+  while ! pid_matches "$pid" "$expected" "$required_arg" "$original_start"; do
     [ "$count" -lt 20 ] || return 1
     sleep 0.05
     count=$((count + 1))
@@ -192,20 +268,42 @@ write_pid() {
   start=$(process_starttime "$pid")
   executable=$(readlink "/proc/$pid/exe")
   [ -n "$start" ] && [ -n "$executable" ] || return 1
+  [ -z "$original_start" ] || [ "$start" = "$original_start" ] || return 1
   printf '%s\n' "$pid" "$start" "$executable" "$expected" "$required_arg" > "$pid_file.new"
   mv -f "$pid_file.new" "$pid_file"
 }
 
 owned_alive() {
   local file="$1" expected="$2" required="${3:-}" pid start executable identity recorded_arg
-  pid=$(read_pid "$file") || return 1
-  start=$(sed -n '2p' "$file")
-  executable=$(sed -n '3p' "$file")
-  identity=$(sed -n '4p' "$file")
-  recorded_arg=$(sed -n '5p' "$file")
+  [ -r "$file" ] || return 1
+  {
+    IFS= read -r pid && IFS= read -r start && IFS= read -r executable &&
+      IFS= read -r identity && IFS= read -r recorded_arg
+  } < "$file" || return 1
   case "$start" in '' | *[!0-9]*) return 1 ;; esac
   [ -n "$executable" ] && [ "$identity" = "$expected" ] && [ "$recorded_arg" = "$required" ] || return 1
   pid_matches "$pid" "$expected" "$required" "$start" "$executable"
+}
+
+cached_owned_alive() {
+  # Read-only supervisor fast path. A changed record needs full validation;
+  # unchanged records only need the kernel starttime/state check. Mutation
+  # paths continue to call owned_alive/stop_owned, including exe/cmdline checks.
+  local file="$1" expected="$2" required="$3" cached="$4" pid start executable identity recorded_arg
+  OWNED_SNAPSHOT=
+  [ -r "$file" ] || return 1
+  {
+    IFS= read -r pid && IFS= read -r start && IFS= read -r executable &&
+      IFS= read -r identity && IFS= read -r recorded_arg
+  } < "$file" || return 1
+  case "$pid:$start" in *[!0-9:]*|:*|*:) return 1 ;; esac
+  [ "$pid" -gt 1 ] && [ -n "$executable" ] && [ "$identity" = "$expected" ] && [ "$recorded_arg" = "$required" ] || return 1
+  read_process_starttime "$pid" || return 1
+  [ "$PROCESS_STARTTIME" = "$start" ] || return 1
+  OWNED_SNAPSHOT="$pid:$start:$executable:$identity:$recorded_arg"
+  if [ "$cached" != "$OWNED_SNAPSHOT" ]; then
+    pid_matches "$pid" "$expected" "$required" "$start" "$executable" || { OWNED_SNAPSHOT=; return 1; }
+  fi
 }
 
 record_process_gone() {
@@ -226,7 +324,9 @@ record_process_gone() {
 }
 
 stop_owned() {
-  local file="$1" expected="$2" required="${3:-}" pid deadline count=0
+  local file="$1" expected="$2" required="${3:-}" pid deadline count=0 name
+  name=${file##*/}
+  cancel_pending_background "${name%.pid}" || return 1
   if owned_alive "$file" "$expected" "$required"; then
     pid=$(read_pid "$file")
     kill -TERM "$pid" 2>/dev/null || true
@@ -251,25 +351,119 @@ stop_owned() {
   rm -f "$file"
 }
 
+cancel_background() {
+  local handoff="$1" pid start count=0
+  [ -d "$handoff" ] || return 0
+  # This private, per-attempt record remains valid across the launcher's exec.
+  { IFS= read -r pid && IFS= read -r start; } < "$handoff/owner" 2>/dev/null || pid=
+  # Revocation also covers a setsid wrapper that has not reached the launcher.
+  : > "$handoff/cancelled" || return 1
+  case "$pid:$start" in *[!0-9:]*|:*|*:) rm -rf "$handoff"; return $? ;; esac
+  while [ "$pid" -gt 1 ] && read_process_starttime "$pid" && [ "$PROCESS_STARTTIME" = "$start" ]; do
+    if [ "$count" -ge 10 ]; then
+      log ERROR 'Cancelled background process is still alive; retained launch ownership'
+      return 1
+    fi
+    kill -KILL "$pid" 2>/dev/null || true
+    sleep 0.05
+    count=$((count + 1))
+  done
+  if ! record_process_gone "$handoff/owner"; then
+    log ERROR 'Cancelled background identity is unresolved; retained launch ownership'
+    return 1
+  fi
+  rm -rf "$handoff"
+}
+
+cancel_pending_background() {
+  local handoff
+  for handoff in "$RUN_DIR/$1.launch."*; do
+    [ -d "$handoff" ] || continue
+    cancel_background "$handoff" || return 1
+  done
+}
+
+spawn_background() {
+  local name="$1" mode="$2" stream="$3" handoff deadline pid start
+  shift 3
+  LAUNCHED_HANDOFF=
+  cancel_pending_background "$name" || return 1
+  handoff=$(mktemp -d "$RUN_DIR/$name.launch.XXXXXX") || return 1
+  (exec 9>&- 8>&-; unset KST_LOCK_HELD; trap '' HUP
+    exec "$KST_SHELL" "$LAUNCH_SCRIPT" "$name" "$mode" "$stream" "$handoff" "$@"
+  ) </dev/null >/dev/null 2>&1 &
+  # setsid may fork when its caller is a process-group leader. The launcher
+  # reports its final PID instead of assuming that $! still owns the command.
+  deadline=$(($(date +%s) + KST_START_TIMEOUT))
+  while [ ! -f "$handoff/ready" ]; do
+    if [ "$(date +%s)" -ge "$deadline" ]; then
+      cancel_background "$handoff"
+      log ERROR "Background launcher timed out: $name"
+      return 1
+    fi
+    sleep 0.05
+  done
+  if ! { IFS= read -r pid && IFS= read -r start; } < "$handoff/owner" ||
+    ! pid_matches "$pid" "$LAUNCH_SCRIPT" "$handoff" "$start"; then
+    cancel_background "$handoff"
+    return 1
+  fi
+  # The final PID is now owned even if opening a FIFO or exec later stalls.
+  if ! : > "$handoff/accepted"; then
+    cancel_background "$handoff"
+    return 1
+  fi
+  LAUNCHED_HANDOFF=$handoff
+}
+
+record_background() {
+  local handoff="$1" record="$2" identity="$3" required="${4:-}" pid start arguments count=0
+  { IFS= read -r pid && IFS= read -r start; } < "$handoff/owner" || return 1
+  # The launcher's argv includes the eventual command. Do not record its shell
+  # executable as the daemon's identity before exec (or while opening a FIFO).
+  while [ "$count" -lt 20 ]; do
+    arguments=$(process_arguments "$pid" "$LAUNCH_SCRIPT" "$handoff" 2>/dev/null) || break
+    if [ "$arguments" != '1 1' ]; then
+      if write_pid "$record" "$pid" "$identity" "$required" "$start"; then
+        rm -rf "$handoff"
+        return 0
+      fi
+      break
+    fi
+    sleep 0.05
+    count=$((count + 1))
+  done
+  cancel_background "$handoff"
+  return 1
+}
+
 launch_logged() {
-  local name="$1" record="$2" identity="$3" required="$4" fifo logger child
+  local name="$1" record="$2" identity="$3" required="$4" fifo logger_handoff child_handoff
   shift 4
   fifo="$RUN_DIR/$name.fifo"
   stop_owned "$record" "$identity" "$required" || return 1
   stop_owned "$RUN_DIR/$name-log.pid" "$SCRIPT_DIR/log-filter.awk" || return 1
   rm -f "$fifo"
   mkfifo -m 0600 "$fifo" || return 1
-  (exec 9>&- 8>&-; unset KST_LOCK_HELD
-    if [ -x "$KST_BUSYBOX" ]; then
-      exec "$KST_BUSYBOX" awk -v destination="$LOG_DIR/$name.log" -f "$SCRIPT_DIR/log-filter.awk" < "$fifo"
-    fi
-    exec awk -v destination="$LOG_DIR/$name.log" -f "$SCRIPT_DIR/log-filter.awk" < "$fifo"
-  ) </dev/null >/dev/null 2>&1 &
-  logger=$!
-  (exec 9>&- 8>&-; unset KST_LOCK_HELD; trap '' HUP; exec "$@" > "$fifo" 2>&1) </dev/null >/dev/null 2>&1 &
-  child=$!
-  write_pid "$RUN_DIR/$name-log.pid" "$logger" "$SCRIPT_DIR/log-filter.awk" || true
-  write_pid "$record" "$child" "$identity" "$required"
+  if [ -x "$KST_BUSYBOX" ]; then
+    spawn_background "$name-log" input "$fifo" "$KST_BUSYBOX" awk -v destination="$LOG_DIR/$name.log" -f "$SCRIPT_DIR/log-filter.awk" || return 1
+  else
+    spawn_background "$name-log" input "$fifo" awk -v destination="$LOG_DIR/$name.log" -f "$SCRIPT_DIR/log-filter.awk" || return 1
+  fi
+  logger_handoff=$LAUNCHED_HANDOFF
+  if ! spawn_background "$name" output "$fifo" "$@"; then
+    cancel_background "$logger_handoff" && rm -f "$fifo"
+    return 1
+  fi
+  child_handoff=$LAUNCHED_HANDOFF
+  if ! record_background "$child_handoff" "$record" "$identity" "$required" ||
+    ! record_background "$logger_handoff" "$RUN_DIR/$name-log.pid" "$SCRIPT_DIR/log-filter.awk"; then
+    cancel_background "$child_handoff"
+    cancel_background "$logger_handoff"
+    stop_owned "$record" "$identity" "$required"
+    stop_logger "$name"
+    return 1
+  fi
 }
 
 stop_logger() {
