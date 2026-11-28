@@ -70,11 +70,8 @@ jobs:
           find tailscale/scripts -type f ! -name '*.awk' -print0 | \
             xargs -0 shellcheck --exclude=SC1090,SC1091,SC2034
 
-      - name: Verify binary manifest
-        run: sha256sum --check files/manifest.sha256
-
-      - name: Build packages
-        run: sh scripts/build-release.sh --use-existing-binaries --output dist
+      - name: Fetch pinned dependencies and build packages
+        run: sh scripts/build-release.sh --output dist
 
       - name: Verify packages
         run: |
@@ -90,9 +87,12 @@ jobs:
         run: |
           sha256sum dist/*.zip | sed 's#dist/##' > /tmp/first-build.sha256
           rm -rf dist
-          sh scripts/build-release.sh --use-existing-binaries --output dist
+          sh scripts/build-release.sh --offline --output dist
           sha256sum dist/*.zip | sed 's#dist/##' > /tmp/second-build.sha256
           diff -u /tmp/first-build.sha256 /tmp/second-build.sha256
+
+      - name: Verify packaging leaves tracked source unchanged
+        run: git diff --exit-code
 
       - name: Upload verified packages
         uses: actions/upload-artifact@v7

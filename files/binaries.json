@@ -1,0 +1,28 @@
+{
+  "tailscale": {
+    "version": "1.104.2",
+    "archives": {
+      "arm": {
+        "url": "https://pkgs.tailscale.com/stable/tailscale_1.104.2_arm.tgz",
+        "sha256": "b694ff9c67235da98798b9592a0cc900bc9d1613041f77722ec9bf4ce2d215cf"
+      },
+      "arm64": {
+        "url": "https://pkgs.tailscale.com/stable/tailscale_1.104.2_arm64.tgz",
+        "sha256": "5776aaa901b5ef1916e66be5bb54b9f481cd399c9c28db123a8cab620efa237b"
+      }
+    }
+  },
+  "hev-socks5-tunnel": {
+    "version": "2.6.8",
+    "binaries": {
+      "arm": {
+        "url": "https://github.com/heiher/hev-socks5-tunnel/releases/download/2.6.8/hev-socks5-tunnel-linux-arm32",
+        "sha256": "d5671c228ed6a8ea06da21dffc2e794f0cf0481b6672389b553814f13d9aba77"
+      },
+      "arm64": {
+        "url": "https://github.com/heiher/hev-socks5-tunnel/releases/download/2.6.8/hev-socks5-tunnel-linux-arm64",
+        "sha256": "847f6c81851132ef6da874fd50ca82bb6988b88ca0aa1c9b21072d6590451069"
+      }
+    }
+  }
+}

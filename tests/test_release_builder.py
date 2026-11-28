@@ -1,6 +1,9 @@
 import hashlib
+import io
+import json
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 import zipfile
@@ -10,6 +13,47 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 BUILDER = ROOT / "scripts" / "build_release.py"
 VERIFIER = ROOT / "scripts" / "verify-package.py"
+
+
+def prepare_dependencies(source: Path, cache: bool = True) -> dict[str, bytes]:
+    """Pin fixture payloads as upstream artifacts, optionally populating the cache."""
+    version = (source / "files/VERSION.txt").read_text().strip().removeprefix("v")
+    dependencies = {
+        "tailscale": {"version": version, "archives": {}},
+        "hev-socks5-tunnel": {"version": "2.6.8", "binaries": {}},
+    }
+    downloads = {}
+    for arch in ("arm", "arm64"):
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+            for binary in ("tailscale", "tailscaled"):
+                data = (source / f"files/{binary}-{arch}").read_bytes()
+                member = tarfile.TarInfo(f"tailscale_{version}_{arch}/{binary}")
+                member.size = len(data)
+                archive.addfile(member, io.BytesIO(data))
+        artifacts = (
+            ("tailscale", "archives", f"https://example.invalid/tailscale_{version}_{arch}.tgz", buffer.getvalue()),
+            ("hev-socks5-tunnel", "binaries", f"https://example.invalid/hev-{arch}",
+             (source / f"files/hev-socks5-tunnel-linux-{arch}").read_bytes()),
+        )
+        for project, kind, url, data in artifacts:
+            digest = hashlib.sha256(data).hexdigest()
+            dependencies[project][kind][arch] = {"url": url, "sha256": digest}
+            downloads[url] = data
+            if cache:
+                cache_dir = source / ".binary-cache"
+                cache_dir.mkdir(exist_ok=True)
+                (cache_dir / digest).write_bytes(data)
+    (source / "files/binaries.json").write_text(json.dumps(dependencies))
+    names = ["files/VERSION.txt"] + [
+        f"files/{binary}-{arch}" for arch in ("arm", "arm64")
+        for binary in ("tailscale", "tailscaled", "hev-socks5-tunnel-linux")
+    ]
+    (source / "files/manifest.sha256").write_text("".join(
+        f"{hashlib.sha256((source / name).read_bytes()).hexdigest()}  {name}\n"
+        for name in sorted(names)
+    ))
+    return downloads
 
 
 class ReleaseBuilderTests(unittest.TestCase):
@@ -54,6 +98,7 @@ class ReleaseBuilderTests(unittest.TestCase):
             path.write_bytes(content)
 
     def build(self, source: Path, output: Path) -> subprocess.CompletedProcess[str]:
+        prepare_dependencies(source)
         return subprocess.run(
             [
                 sys.executable,
@@ -122,6 +167,46 @@ class ReleaseBuilderTests(unittest.TestCase):
                         other = "arm64" if arch == "arm" else "arm"
                         self.assertNotIn(f"files/tailscale-{other}", names)
             self.assertEqual(customize_before, (source / "customize.sh").read_bytes())
+
+    def test_clean_source_builds_offline_without_writing_tracked_files(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source = Path(temp_dir) / "source"
+            self.make_source(source)
+            prepare_dependencies(source)
+            for name in (source / "files").iterdir():
+                if name.name.startswith(("tailscale-", "tailscaled-", "hev-socks5-tunnel-")):
+                    name.unlink()
+            before = {str(path.relative_to(source)): path.read_bytes()
+                      for path in source.rglob("*") if path.is_file()}
+            output = Path(temp_dir) / "packages"
+            result = subprocess.run(
+                [sys.executable, str(BUILDER), "--source", str(source), "--output", str(output), "--offline"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(0, result.returncode, result.stderr)
+            self.assertEqual(3, len(list(output.glob("*.zip"))))
+            self.assertEqual(before, {str(path.relative_to(source)): path.read_bytes()
+                                      for path in source.rglob("*") if path.is_file()})
+            with zipfile.ZipFile(output / "KernelSU-Tailscaled-v1.2.3.4.zip") as archive:
+                self.assertEqual(b"arm-cli", archive.read("files/tailscale-arm"))
+                self.assertEqual(b"arm64-tunnel", archive.read("files/hev-socks5-tunnel-linux-arm64"))
+                self.assertNotIn("files/binaries.json", archive.namelist())
+
+    def test_bad_payload_pin_fails_before_writing_packages(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source = Path(temp_dir) / "source"
+            self.make_source(source)
+            prepare_dependencies(source)
+            pins = source / "files/manifest.sha256"
+            pins.write_text(pins.read_text().replace(hashlib.sha256(b"arm-cli").hexdigest(), "0" * 64))
+            output = Path(temp_dir) / "packages"
+            result = subprocess.run(
+                [sys.executable, str(BUILDER), "--source", str(source), "--output", str(output), "--offline"],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(0, result.returncode)
+            self.assertIn("SHA-256 mismatch: files/tailscale-arm", result.stderr)
+            self.assertFalse(output.exists())
 
 
 if __name__ == "__main__":
