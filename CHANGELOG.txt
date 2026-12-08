@@ -1,3 +1,9 @@
+v2.0.6
+
+- Add an English/Chinese toggle to every WebUI screen using i18next, with the
+  selected language remembered across reloads.
+- Advance versionCode to 20000018 so the updated WebUI can replace v2.0.5.
+
 v2.0.5
 
 - Fix native Android control/UDP socket routing using the official interface

@@ -146,3 +146,30 @@ test("official panel navigation stays on the fixed loopback address", async ({ p
   await page.locator('[data-action="open-panel"]').click();
   await expect(page).toHaveURL("http://127.0.0.1:8088/");
 });
+
+test("English toggle persists and follows every view", async ({ page }) => {
+  await mockBridge(page, running);
+  await page.getByRole("button", { name: "切换到英文" }).click();
+  await expect(page.locator("html")).toHaveAttribute("lang", "en");
+  await expect(page.locator("[data-action=disable]")).toContainText("Disable");
+  expect(await page.evaluate(() => window.__kst.commands)).toEqual(["status-json"]);
+  await checkLayout(page);
+  const toggle = await page.locator(".language-toggle").boundingBox();
+  const header = await page.locator("header").boundingBox();
+  expect(toggle!.x + toggle!.width).toBeGreaterThan(header!.x + header!.width - 5);
+  await page.reload();
+  await expect(page.locator("[data-action=disable]")).toContainText("Disable");
+  await page.locator("[data-action=engine-page]").click();
+  await expect(page.getByRole("heading", { name: "Tailscale engine update" })).toBeVisible();
+  await page.locator("[data-action=engine-check]").click();
+  await page.locator("[data-action=engine-prepare]").click();
+  await expect(page.locator("[data-action=engine-apply]")).toBeVisible();
+  await checkLayout(page);
+  await page.locator("[data-action=back]").click();
+  await page.locator("[data-action=logs]").click();
+  await expect(page.getByRole("heading", { name: "Runtime logs" })).toBeVisible();
+  await page.locator(".language-toggle").click();
+  await expect(page.getByRole("heading", { name: "运行日志" })).toBeVisible();
+  await expect(page.locator("pre")).toContainText("fixture log line");
+  await checkLayout(page);
+});

@@ -1,3 +1,4 @@
+import { language, setLanguage, t } from "./i18n";
 import {
   ArrowLeft,
   Circle,
@@ -27,6 +28,7 @@ const root: HTMLElement = applicationRoot;
 
 let currentStatus: RuntimeStatus | null = null;
 let busy = false;
+let renderCurrentView = () => renderMessage(root, t("readingStatus"), t("pleaseWait"));
 const idleDisabled = new WeakMap<HTMLButtonElement, boolean>();
 
 function drawIcons(): void {
@@ -66,19 +68,23 @@ function announce(message: string, isError = false): void {
 async function execute(action: ModuleAction, remainingMs?: number): Promise<string> {
   const result = await runAction(action, remainingMs);
   if (result.exitCode !== 0) {
-    throw new Error(result.stderr.trim() || result.stdout.trim() || `命令失败 (${result.exitCode})`);
+    throw new Error(result.stderr.trim() || result.stdout.trim() || t("commandFailed", { code: result.exitCode }));
   }
   return result.stdout;
 }
 
 async function refreshStatus(): Promise<void> {
   currentStatus = parseRuntimeStatus(await execute("status-json"));
-  renderDashboard(root, currentStatus);
+  const status = currentStatus;
+  renderCurrentView = () => renderDashboard(root, status);
+  renderCurrentView();
   drawIcons();
 }
 
 async function showLogs(kind: "logs" | "diagnostics"): Promise<void> {
-  renderLogs(root, await execute(kind), kind);
+  const logs = await execute(kind);
+  renderCurrentView = () => renderLogs(root, logs, kind);
+  renderCurrentView();
   drawIcons();
 }
 
@@ -94,7 +100,7 @@ async function waitForWeb(): Promise<void> {
     if (status.components.web === "running") return;
     await delay(Math.min(500, Math.max(0, deadline - Date.now())));
   }
-  throw new Error("本地面板启动超时，请刷新状态确认结果");
+  throw new Error(t("panelTimeout"));
 }
 
 async function openPanel(): Promise<void> {
@@ -102,17 +108,29 @@ async function openPanel(): Promise<void> {
     await execute("web-restart");
     await waitForWeb();
   }
-  if (!currentStatus) throw new Error("状态不可用");
+  if (!currentStatus) throw new Error(t("statusUnavailable"));
   window.location.href = currentStatus.panelURL;
 }
 
 async function handleAction(action: string): Promise<void> {
   if (busy) return;
-  if (action === 'engine-apply' && !window.confirm('应用已校验的 Tailscale 引擎？服务会短暂重启，登录与配置保留。')) return;
-  if (action === "migrate-legacy" && !window.confirm("迁移旧模块身份？\n旧模块须已禁用或移除，且旧、新运行时均已停止；新身份必须不存在。旧文件将保留，迁移后等待单独启用。")) return;
-  if (action === "apply-staged" && !window.confirm("应用暂存运行时？\n当前运行时将停止并切换至已验证的暂存版本。此操作更新运行时，不更新当前管理器中的 WebUI，也不重启设备。")) return;
+  if (action === "toggle-language") {
+    setBusy(true);
+    try {
+      await setLanguage(language() === "en" ? "zh-CN" : "en");
+      renderCurrentView();
+      drawIcons();
+      root.querySelector<HTMLButtonElement>(".language-toggle")?.focus();
+    } finally {
+      setBusy(false);
+    }
+    return;
+  }
+  if (action === 'engine-apply' && !window.confirm(t("confirmEngine"))) return;
+  if (action === "migrate-legacy" && !window.confirm(t("confirmMigration"))) return;
+  if (action === "apply-staged" && !window.confirm(t("confirmStaged"))) return;
   setBusy(true);
-  announce("处理中");
+  announce(t("processing"));
   try {
     switch (action) {
       case 'engine-page':
@@ -121,9 +139,10 @@ async function handleAction(action: string): Promise<void> {
       case 'engine-prepare':
       case 'engine-apply': {
         const command = action === 'engine-page' ? 'engine-status' : action;
-        announce(action === 'engine-prepare' ? '正在下载并校验，当前服务继续运行…' : '处理中');
+        announce(action === 'engine-prepare' ? t("preparingEngine") : t("processing"));
         const engine = parseEngineStatus(await execute(command));
-        renderEngineUpdate(root, engine);
+        renderCurrentView = () => renderEngineUpdate(root, engine);
+        renderCurrentView();
         drawIcons();
         break;
       }
@@ -141,9 +160,9 @@ async function handleAction(action: string): Promise<void> {
         break;
       case "migration-status": {
         const labels: Record<string, string> = {
-          "migration-incomplete": "迁移未完成", "awaiting-enable": "已迁移，待启用",
-          "destination-exists": "新模块身份已存在", "migration-required": "待迁移",
-          "no-legacy-identity": "未发现旧身份",
+          "migration-incomplete": t("migrationIncomplete"), "awaiting-enable": t("migrationAwaitingEnable"),
+          "destination-exists": t("identityExists"), "migration-required": t("migrationRequired"),
+          "no-legacy-identity": t("noLegacyIdentity"),
         };
         const data: unknown = JSON.parse(await execute("migration-status"));
         if (!data || typeof data !== "object" || !("state" in data) || typeof data.state !== "string" || !Object.hasOwn(labels, data.state)) throw new Error("Invalid migration status");
@@ -153,8 +172,8 @@ async function handleAction(action: string): Promise<void> {
       case "copy-ip":
         if (currentStatus?.ipv4) {
           await navigator.clipboard.writeText(currentStatus.ipv4);
-          announce("Tailscale IP 已复制");
-          toast("Tailscale IP 已复制");
+          announce(t("ipCopied"));
+          toast(t("ipCopied"));
         }
         break;
       case "open-panel":
@@ -171,7 +190,8 @@ async function handleAction(action: string): Promise<void> {
     }
   } catch (error) {
     if (!currentStatus) {
-      renderMessage(root, "状态不可用", errorMessage(error));
+      renderCurrentView = () => renderMessage(root, t("statusUnavailable"), errorMessage(error));
+      renderCurrentView();
       drawIcons();
     }
     announce(errorMessage(error), true);
@@ -185,6 +205,6 @@ root.addEventListener("click", (event) => {
   if (button?.dataset.action) void handleAction(button.dataset.action);
 });
 
-renderMessage(root, "正在读取状态", "请稍候");
+renderCurrentView();
 drawIcons();
 void handleAction("refresh");
