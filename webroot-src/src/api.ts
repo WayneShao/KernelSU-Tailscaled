@@ -1,3 +1,4 @@
+import { t } from "./i18n";
 import { exec } from "kernelsu";
 
 export type ModuleAction =
@@ -43,7 +44,7 @@ function deadlineFor(action: ModuleAction, remainingMs?: number): number {
   }
   const maximum = action === 'engine-prepare' ? 180_000 : ["status-json", "logs", "diagnostics", "migration-status"].includes(action) ? 40_000 : 90_000;
   if (remainingMs !== undefined && (!Number.isFinite(remainingMs) || remainingMs < 2_000)) {
-    throw new Error("操作超时，请刷新状态确认结果");
+    throw new Error(t("operationTimeout"));
   }
   return Math.min(remainingMs ?? maximum, maximum);
 }
@@ -61,7 +62,7 @@ export async function runAction(action: ModuleAction, remainingMs?: number): Pro
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const expired = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error(`操作超时 (${deadline / 1_000}s)，请刷新状态确认结果`)), deadline);
+      timer = setTimeout(() => reject(new Error(t("operationDeadline", { seconds: deadline / 1_000 }))), deadline);
     });
     const result = await Promise.race([exec(commandFor(action, remainingMs)), expired]);
     return {

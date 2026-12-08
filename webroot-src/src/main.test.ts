@@ -17,6 +17,7 @@ async function boot(data: unknown = running) {
 }
 
 beforeEach(() => {
+  localStorage.clear();
   vi.resetModules();
   vi.resetAllMocks();
   document.body.innerHTML = '<main id="app"></main>';
@@ -181,5 +182,51 @@ describe("dashboard actions", () => {
     expect(vi.mocked(exec).mock.calls).toHaveLength(calls);
     expect(vi.mocked(exec).mock.calls.some(([command]) => command.endsWith(" restart"))).toBe(false);
     expect(button("open-panel")?.disabled).toBe(false);
+  });
+});
+
+describe("language switching", () => {
+  it("switches the loaded dashboard without commands and remembers the language", async () => {
+    await boot();
+    const calls = vi.mocked(exec).mock.calls.length;
+    button("toggle-language").click();
+    await settled();
+    expect(document.documentElement.lang).toBe("en");
+    expect(button("disable").textContent).toContain("Disable");
+    expect(document.querySelector("[data-lifecycle=running]")?.textContent).toContain("Running");
+    expect(localStorage.getItem("kst-language")).toBe("en");
+    expect(vi.mocked(exec).mock.calls).toHaveLength(calls);
+    button("toggle-language").click();
+    await settled();
+    expect(document.documentElement.lang).toBe("zh-CN");
+    expect(button("disable").textContent).toContain("禁用");
+  });
+
+  it("loads saved English and translates confirmations and timeout messages", async () => {
+    localStorage.setItem("kst-language", "en");
+    await boot(degraded);
+    expect(button("apply-staged").textContent).toContain("Apply staged update");
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    button("apply-staged").click();
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining("Apply the staged runtime?"));
+    vi.useFakeTimers();
+    vi.mocked(exec).mockReturnValueOnce(new Promise(() => {}));
+    button("restart").click();
+    await vi.advanceTimersByTimeAsync(90_000);
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain("Operation timed out (90s)");
+  });
+
+  it("switches log screens without replacing raw log output", async () => {
+    await boot();
+    vi.mocked(exec).mockResolvedValueOnce(result("原始日志 <script>bad()</script>"));
+    button("logs").click();
+    await settled();
+    const calls = vi.mocked(exec).mock.calls.length;
+    button("toggle-language").click();
+    await settled();
+    expect(document.querySelector("h1")?.textContent).toBe("Runtime logs");
+    expect(document.querySelector("pre")?.textContent).toBe("原始日志 <script>bad()</script>");
+    expect(document.querySelector("script")).toBeNull();
+    expect(vi.mocked(exec).mock.calls).toHaveLength(calls);
   });
 });

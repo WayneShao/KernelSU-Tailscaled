@@ -1,10 +1,6 @@
+import { language, t } from "./i18n";
 import type { ComponentState, Lifecycle, RuntimeStatus } from "./model";
 import type { EngineStatus } from './engine';
-
-const lifecycleLabels: Record<Lifecycle, string> = {
-  disabled: "已禁用", stopped: "已停止", starting: "启动中", running: "运行中",
-  degraded: "降级", failed: "失败", "migration-required": "待迁移",
-};
 
 function appendText(parent: HTMLElement, tagName: keyof HTMLElementTagNameMap, text: string, className?: string): HTMLElement {
   const element = document.createElement(tagName);
@@ -19,8 +15,8 @@ function valueOrDash(value: string | null): string {
 }
 
 function preference(value: boolean | null): string {
-  if (value === null) return "未知";
-  return value ? "接受" : "不接受";
+  if (value === null) return t("unknown");
+  return value ? t("accept") : t("reject");
 }
 
 function addFact(parent: HTMLElement, label: string, value: string): void {
@@ -36,7 +32,7 @@ function addComponent(parent: HTMLElement, label: string, state: ComponentState)
   row.className = "component-row";
   row.dataset.state = state;
   appendText(row, "span", label);
-  appendText(row, "span", state === "running" ? "运行中" : state === "stopped" ? "已停止" : "未知", "component-value");
+  appendText(row, "span", state === "running" ? t("running") : state === "stopped" ? t("stopped") : t("unknown"), "component-value");
   parent.append(row);
 }
 
@@ -74,44 +70,48 @@ function addButton(parent: HTMLElement, action: string, label: string, title: st
 }
 
 export function renderDashboard(root: HTMLElement, status: RuntimeStatus): void {
+  const lifecycleLabels: Record<Lifecycle, string> = {
+    disabled: t("disabled"), stopped: t("stopped"), starting: t("starting"), running: t("running"),
+    degraded: t("degraded"), failed: t("failed"), "migration-required": t("migrationRequired"),
+  };
   root.replaceChildren();
 
-  const header = document.createElement("header");
+  const header = createHeader();
   appendText(header, "h1", "KernelSU-Tailscaled");
-  appendText(header, "p", status.hostname ?? "设备名称未知", "device-name");
+  appendText(header, "p", status.hostname ?? t("unknownDevice"), "device-name");
   const state = appendText(header, "p", `${lifecycleLabels[status.lifecycle]} · ${status.backendState}`, "backend-state");
   state.dataset.lifecycle = status.lifecycle;
   root.append(header);
 
   const actions = document.createElement("nav");
   actions.className = "primary-actions";
-  actions.setAttribute("aria-label", "运行控制");
+  actions.setAttribute("aria-label", t("runtimeControls"));
   const migrationRequired = status.lifecycle === "migration-required" || status.diagnostics.some((item) => item.code === "migration-required");
   const awaitingEnable = status.diagnostics.some((item) => item.code === "migration-awaiting-enable");
   const enable = !status.enabled || awaitingEnable;
-  if (!migrationRequired) addButton(actions, enable ? "enable" : "disable", enable ? "启用" : "禁用", enable ? "启用 Tailscale" : "禁用 Tailscale");
-  addButton(actions, "refresh", "刷新", "刷新状态");
-  addButton(actions, "copy-ip", "复制 IP", "复制 Tailscale IPv4 地址").disabled = status.ipv4 === null;
-  addButton(actions, "restart", "重启服务", "重启 Tailscale 模块服务").disabled = !status.enabled || migrationRequired || awaitingEnable;
+  if (!migrationRequired) addButton(actions, enable ? "enable" : "disable", enable ? t("enable") : t("disable"), enable ? t("enableTailscale") : t("disableTailscale"));
+  addButton(actions, "refresh", t("refresh"), t("refreshStatus"));
+  addButton(actions, "copy-ip", t("copyIP"), t("copyIPv4")).disabled = status.ipv4 === null;
+  addButton(actions, "restart", t("restart"), t("restartModule")).disabled = !status.enabled || migrationRequired || awaitingEnable;
   root.append(actions);
 
   const updateControls = document.createElement("section");
-  appendText(updateControls, "h2", "更新控制");
+  appendText(updateControls, "h2", t("updateControls"));
   const updateFacts = document.createElement("dl");
-  addFact(updateFacts, "当前运行时", status.runtime.activeVersion ?? "未知");
-  addFact(updateFacts, "待应用版本", status.runtime.stagedVersion ?? "无");
+  addFact(updateFacts, t("currentRuntime"), status.runtime.activeVersion ?? t("unknown"));
+  addFact(updateFacts, t("stagedVersion"), status.runtime.stagedVersion ?? t("none"));
   updateControls.append(updateFacts);
-  addButton(updateControls, 'engine-page', 'Tailscale 引擎更新', '检查和更新官方 Tailscale 引擎');
+  addButton(updateControls, 'engine-page', t("engineUpdate"), t("engineUpdateDescription"));
   if (status.runtime.stagedVersion) {
-    appendText(updateControls, "p", "更新已暂存；模块文件将在 Android 重启后完成切换。", "notice");
-    addButton(updateControls, "apply-staged", "应用暂存更新", "应用暂存更新");
+    appendText(updateControls, "p", t("stagedNotice"), "notice");
+    addButton(updateControls, "apply-staged", t("applyStaged"), t("applyStaged"));
   }
   root.append(updateControls);
 
   if (migrationRequired || status.diagnostics.length > 0 || status.health.length > 0) {
     const warnings = document.createElement("section");
     warnings.className = "diagnostics";
-    appendText(warnings, "h2", "诊断");
+    appendText(warnings, "h2", t("diagnostics"));
     for (const diagnostic of status.diagnostics) {
       const item = document.createElement("div");
       item.className = "diagnostic";
@@ -124,100 +124,114 @@ export function renderDashboard(root: HTMLElement, status: RuntimeStatus): void 
       const item = appendText(warnings, "p", message, "upstream-health");
       item.dataset.severity = "warning";
     }
-    if (migrationRequired) addButton(warnings, "migrate-legacy", "迁移旧身份", "迁移旧模块身份");
+    if (migrationRequired) addButton(warnings, "migrate-legacy", t("migrate"), t("migrateDescription"));
     root.append(warnings);
   }
 
   const network = document.createElement("section");
-  appendText(network, "h2", "网络");
+  appendText(network, "h2", t("network"));
   const facts = document.createElement("dl");
-  addFact(facts, "模块启用意图", status.enabled ? "已启用" : "已禁用");
+  addFact(facts, t("enabledIntent"), status.enabled ? t("enabled") : t("disabled"));
   addFact(facts, "Tailscale IPv4", valueOrDash(status.ipv4));
-  addFact(facts, "运行模式", status.mode === "native" ? "Native TUN" : "Userspace");
-  addFact(facts, "接受路由", preference(status.acceptRoutes));
-  addFact(facts, "接受 DNS", preference(status.acceptDNS));
-  addFact(facts, "出口节点", valueOrDash(status.exitNode));
+  addFact(facts, t("mode"), status.mode === "native" ? "Native TUN" : "Userspace");
+  addFact(facts, t("acceptRoutes"), preference(status.acceptRoutes));
+  addFact(facts, t("acceptDNS"), preference(status.acceptDNS));
+  addFact(facts, t("exitNode"), valueOrDash(status.exitNode));
   network.append(facts);
   root.append(network);
 
   const health = document.createElement("section");
-  appendText(health, "h2", "组件");
+  appendText(health, "h2", t("components"));
   const components = document.createElement("div");
   components.className = "component-list";
   addComponent(components, "Supervisor", status.components.supervisor);
   addComponent(components, "tailscaled", status.components.daemon);
-  addComponent(components, "数据平面", status.components.dataPlane);
-  addComponent(components, "本地面板", status.components.web);
+  addComponent(components, t("dataPlane"), status.components.dataPlane);
+  addComponent(components, t("localPanel"), status.components.web);
   health.append(components);
   root.append(health);
 
   const versions = document.createElement("section");
-  appendText(versions, "h2", "版本");
+  appendText(versions, "h2", t("versions"));
   const versionFacts = document.createElement("dl");
-  addFact(versionFacts, "模块", status.moduleVersion);
+  addFact(versionFacts, t("module"), status.moduleVersion);
   addFact(versionFacts, "Tailscale", status.tailscaleVersion);
-  addFact(versionFacts, "活动运行时", status.runtime.activeVersion ?? "未知");
-  addFact(versionFacts, "待应用运行时", status.runtime.stagedVersion ?? "无");
-  addFact(versionFacts, "上一运行时", status.runtime.previousVersion ?? "无");
+  addFact(versionFacts, t("activeRuntime"), status.runtime.activeVersion ?? t("unknown"));
+  addFact(versionFacts, t("stagedRuntime"), status.runtime.stagedVersion ?? t("none"));
+  addFact(versionFacts, t("previousRuntime"), status.runtime.previousVersion ?? t("none"));
   versions.append(versionFacts);
   root.append(versions);
 
   const secondary = document.createElement("nav");
   secondary.className = "secondary-actions";
-  secondary.setAttribute("aria-label", "详情操作");
-  addButton(secondary, "logs", "日志", "查看最近日志");
-  addButton(secondary, "diagnostics", "诊断记录", "查看诊断记录");
-  addButton(secondary, "migration-status", "迁移状态", "查看迁移状态");
-  addButton(secondary, "open-panel", "打开完整面板", "打开 Tailscale 完整面板").disabled = migrationRequired || awaitingEnable;
+  secondary.setAttribute("aria-label", t("detailsActions"));
+  addButton(secondary, "logs", t("logs"), t("viewLogs"));
+  addButton(secondary, "diagnostics", t("diagnosticRecords"), t("viewDiagnostics"));
+  addButton(secondary, "migration-status", t("migrationStatus"), t("viewMigrationStatus"));
+  addButton(secondary, "open-panel", t("openPanel"), t("openTailscalePanel")).disabled = migrationRequired || awaitingEnable;
   root.append(secondary);
 }
 
 export function renderEngineUpdate(root: HTMLElement, status: EngineStatus): void {
   root.replaceChildren();
-  const header = document.createElement('header');
-  appendText(header, 'h1', 'Tailscale 引擎更新');
+  const header = createHeader();
+  appendText(header, 'h1', t("engineUpdate"));
   root.append(header);
   const section = document.createElement('section');
   const facts = document.createElement('dl');
-  addFact(facts, '当前引擎', status.current || '未知');
-  addFact(facts, '官方稳定版', status.latest || '尚未检查');
-  addFact(facts, '已校验待安装', status.staged || '无');
+  addFact(facts, t("currentEngine"), status.current || t("unknown"));
+  addFact(facts, t("stableRelease"), status.latest || t("notChecked"));
+  addFact(facts, t("verifiedEngine"), status.staged || t("none"));
   section.append(facts);
-  appendText(section, 'p', '从 Tailscale 官方下载并校验。应用更新会短暂重启服务，保留登录和配置；设备无需重启。');
-  addButton(section, 'engine-check', '检查更新', '检查官方稳定版');
+  appendText(section, 'p', t("engineNotice"));
+  addButton(section, 'engine-check', t("checkUpdates"), t("checkStable"));
   if (status.latest) addButton(section, 'engine-prepare',
-    status.latest === status.current ? '重新下载并校验' : '下载并校验', '下载并校验官方引擎');
-  if (status.staged) addButton(section, 'engine-apply', '应用引擎更新', '应用已校验引擎');
-  addButton(section, 'back', '返回', '返回状态页');
+    status.latest === status.current ? t("redownload") : t("download"), t("downloadEngine"));
+  if (status.staged) addButton(section, 'engine-apply', t("applyEngine"), t("applyVerified"));
+  addButton(section, 'back', t("back"), t("backToStatus"));
   root.append(section);
 }
 
 export function renderLogs(root: HTMLElement, logs: string, kind: "logs" | "diagnostics" = "logs"): void {
   root.replaceChildren();
-  const header = document.createElement("header");
+  const header = createHeader();
   appendText(header, "p", "KernelSU-Tailscaled", "eyebrow");
-  appendText(header, "h1", kind === "logs" ? "运行日志" : "诊断记录");
+  appendText(header, "h1", kind === "logs" ? t("runtimeLogs") : t("diagnosticRecords"));
   root.append(header);
   const pre = document.createElement("pre");
-  pre.textContent = logs || "暂无日志";
+  pre.textContent = logs || t("noLogs");
   root.append(pre);
   const actions = document.createElement("nav");
   actions.className = "secondary-actions";
-  addButton(actions, kind === "logs" ? "refresh-logs" : "refresh-diagnostics", "刷新", "刷新记录");
-  addButton(actions, "back", "返回", "返回状态页");
+  addButton(actions, kind === "logs" ? "refresh-logs" : "refresh-diagnostics", t("refresh"), t("refreshRecords"));
+  addButton(actions, "back", t("back"), t("backToStatus"));
   root.append(actions);
 }
 
 export function renderMessage(root: HTMLElement, title: string, message: string, retryAction = "refresh"): void {
   root.replaceChildren();
-  const header = document.createElement("header");
+  const header = createHeader();
   appendText(header, "p", "KernelSU-Tailscaled", "eyebrow");
   appendText(header, "h1", title);
   root.append(header);
   appendText(root, "p", message, "message");
   const actions = document.createElement("nav");
   actions.className = "secondary-actions";
-  addButton(actions, retryAction, "重试", "重试当前操作");
-  if (retryAction !== "refresh") addButton(actions, "back", "返回", "返回状态页");
+  addButton(actions, retryAction, t("retry"), t("retryAction"));
+  if (retryAction !== "refresh") addButton(actions, "back", t("back"), t("backToStatus"));
   root.append(actions);
+}
+
+function createHeader(): HTMLElement {
+  const header = document.createElement("header");
+  const toggle = document.createElement("button");
+  toggle.type = "button";
+  toggle.className = "language-toggle";
+  toggle.dataset.action = "toggle-language";
+  toggle.textContent = language() === "en" ? "中文" : "English";
+  toggle.lang = language() === "en" ? "zh-CN" : "en";
+  toggle.title = t("switchLanguage");
+  toggle.setAttribute("aria-label", t("switchLanguage"));
+  header.append(toggle);
+  return header;
 }

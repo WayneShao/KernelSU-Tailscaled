@@ -7,3 +7,6 @@ __pycache__/
 webroot-src/node_modules/
 webroot-src/dist/
 *.zip
+
+# MacOS
+.DS_Store
