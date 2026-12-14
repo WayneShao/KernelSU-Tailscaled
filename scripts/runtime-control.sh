@@ -18,6 +18,8 @@ kst_private_root || exit 1
 . "$BUNDLE_DIR/scripts/migrate-legacy.sh"
 . "$BUNDLE_DIR/tailscale/scripts/engine-update.sh"
 
+# Invoked indirectly by with_control_lock below.
+# shellcheck disable=SC2329
 kst_dispatch() {
   if [ "$1" != boot ]; then
     locked_current=$(kst_current) || return 1
