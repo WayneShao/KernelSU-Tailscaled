@@ -3,6 +3,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import tempfile
 import unittest
@@ -161,6 +162,38 @@ touch "$KST_ACTIVE_DIR/update"
         self.assertEqual((Path(first["TS_DIR"]) / "current").resolve().name,
                          (Path(second["TS_DIR"]) / "current").resolve().name)
         self.assertEqual(archive_hash, hashlib.sha256(self.archive.read_bytes()).hexdigest())
+
+    def test_truncated_manager_prop_recovers_before_hot_finalize(self):
+        env = self.device('truncated')
+        self.install(env)
+        active = Path(env['KST_ACTIVE_DIR'])
+        staged = Path(env['KST_STAGED_DIR'])
+        state = Path(env['TS_DIR'])
+        current = (state / 'current').resolve()
+        canonical = (current / 'module.prop').read_bytes()
+        prop = active / 'module.prop'
+        prop.write_bytes(b'description=interrupted copy\n')
+        (state / 'run/lifecycle').write_text('running\n')
+
+        def run(name):
+            subprocess.run(['sh', str(current / 'scripts' / name)], check=True,
+                           env=dict(env, BUNDLE_DIR=str(current)), timeout=10)
+
+        with socket.socket(socket.AF_UNIX) as sock:
+            sock.bind(str(state / 'run/tailscaled.sock'))
+            run('hot-finalize.sh')
+            self.assertTrue((active / 'update').exists())
+            run('status-summary.sh')
+            self.assertEqual(canonical, prop.read_bytes())
+            self.assertEqual(canonical, (staged / 'module.prop').read_bytes())
+            run('hot-finalize.sh')
+            self.assertFalse((active / 'update').exists())
+            self.assertFalse(staged.exists())
+            run('status-summary.sh')
+            self.assertIn(b'description=[', prop.read_bytes())
+            self.assertEqual([line for line in canonical.splitlines() if not line.startswith(b'description=')],
+                             [line for line in prop.read_bytes().splitlines() if not line.startswith(b'description=')])
+            self.assertEqual(canonical, (current / 'module.prop').read_bytes())
 
     def test_reinstall_starts_identical_generation_and_preserves_identity_config(self):
         env = self.device("existing")

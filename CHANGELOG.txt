@@ -1,3 +1,13 @@
+v2.0.6
+
+- Bundle Tailscale 1.106.5-kst1 for ARM and ARM64 with Android DNS and older
+  kernel routing fixes. Update via module ZIP; WebUI version checks remain
+  available, but replacing the patched engine with a stock build is disabled.
+- Restore missing module name, version and author from the verified release
+  when a status refresh encounters a damaged module.prop. Skip unchanged writes
+  and avoid modifying an unrelated pending update.
+- Validated with automated tests and emulated engines, not on Android hardware.
+
 v2.0.5
 
 - Fix native Android control/UDP socket routing using the official interface

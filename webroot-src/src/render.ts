@@ -184,7 +184,7 @@ export function renderEngineUpdate(root: HTMLElement, status: EngineStatus): voi
   addFact(facts, '已校验待安装', status.staged || '无');
   section.append(facts);
   const pinned = status.policy === 'bundled-compatibility';
-  if (pinned) appendText(section, 'p', '此 beta 使用兼容性补丁引擎，暂时锁定内置版本，避免官方引擎更新覆盖修复。');
+  if (pinned) appendText(section, 'p', '内置引擎包含 Android 兼容性修复。此处只能检查官方版本，请安装新版模块 ZIP 更新引擎。');
   else appendText(section, 'p', '从 Tailscale 官方下载并校验。应用更新会短暂重启服务，保留登录和配置；设备无需重启。');
   addButton(section, 'engine-check', '检查更新', '检查官方稳定版');
   if (!pinned && status.latest) addButton(section, 'engine-prepare',

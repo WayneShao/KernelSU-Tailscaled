@@ -13,6 +13,8 @@ cleanup(){
 }
 trap cleanup EXIT
 mount --make-rprivate /
+# The daemon reads TUN queues from sysfs in this private network namespace.
+mount -t sysfs -o ro,nosuid,nodev,noexec sysfs /sys
 : > "$work/resolv.conf"; mount --bind "$work/resolv.conf" /etc/resolv.conf
 : > "$work/tun"; mount --bind /dev/net/tun "$work/tun"
 ip link set lo up

@@ -12,6 +12,8 @@ describe('engine updates', () => {
     expect(root.querySelector('[data-action=engine-prepare]')).toBeNull();
     expect(root.querySelector('[data-action=engine-apply]')).toBeNull();
     expect(root.textContent).toContain('兼容性');
+    expect(root.textContent).toContain('模块 ZIP');
+    expect(root.textContent).not.toContain('beta');
     expect(root.querySelector('[data-action=engine-check]')).not.toBeNull();
   });
   it('rejects unexpected version content', () => {

@@ -4,12 +4,12 @@ set -euo pipefail
 [[ $# == 2 ]] || { echo "usage: GO=/path/to/go $0 UPSTREAM_TARBALL OUTPUT_PARENT"; exit 2; }
 archive=$(realpath "$1"); output=$(realpath "$2")
 fixtures=$(cd "$(dirname "$0")" && pwd)
-[[ $(sha256sum "$archive" | cut -d ' ' -f 1) == 862f12b3177d5e961f2a86cf82fb1ff3551786afcaf95f2dc9a8318889f98732 ]] || { echo 'Unexpected source archive'; exit 2; }
+[[ $(sha256sum "$archive" | cut -d ' ' -f 1) == bd66c6e2f1ab47b34c648d701ec3c3e0c47ac18dbaf2d49182328c7bee08f450 ]] || { echo 'Unexpected source archive'; exit 2; }
 work=$(mktemp -d "$output/issue1-pair.XXXXXX")
 printf 'Evidence directory: %s\n' "$work"
 # Extraction is only of the pinned upstream archive into a newly-created directory.
 tar -xzf "$archive" -C "$work"
-src="$work/tailscale-1.104.4"
+src="$work/tailscale-1.106.5"
 cp "$fixtures/run-isolated.sh" "$fixtures/dnsproxyd.py" "$work/"
 chmod +x "$work/run-isolated.sh"
 gcc -Wall -Wextra -Werror -O2 "$fixtures/reject-strict.c" -o "$work/reject-strict"

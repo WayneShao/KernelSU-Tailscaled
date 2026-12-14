@@ -53,9 +53,9 @@ func main() {
 	defer cancel2()
 	nd := &net.Dialer{}
 	scoped := netns.FromDialer(log.Printf, netmon.NewStatic(), nd)
-	originalControl := nd.Control
-	nd.Control = func(network, address string, raw syscall.RawConn) error {
-		e := originalControl(network, address, raw)
+	originalControl := nd.ControlContext
+	nd.ControlContext = func(ctx context.Context, network, address string, raw syscall.RawConn) error {
+		e := originalControl(ctx, network, address, raw)
 		raw.Control(func(fd uintptr) {
 			bound, _ := unix.GetsockoptString(int(fd), unix.SOL_SOCKET, unix.SO_BINDTODEVICE)
 			fmt.Printf("bound-interface=%q\n", bound)

@@ -15,7 +15,7 @@ engine_at_least() {
   }'
 }
 
-# A compatibility beta must not silently replace its patched engine with an
+# A compatibility build must not silently replace its patched engine with an
 # official override. Missing policy preserves stable-release behavior.
 engine_policy() {
   ENGINE_POLICY=official
@@ -31,7 +31,7 @@ engine_policy() {
 engine_require_official_updates() {
   engine_policy || return 1
   [ "$ENGINE_POLICY" = official ] && return 0
-  echo 'This compatibility beta pins its patched engine; official engine updates are disabled.' >&2
+  echo 'This build pins its Android compatibility engine. Install a module ZIP to update it.' >&2
   return 1
 }
 
