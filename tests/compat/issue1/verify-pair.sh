@@ -25,10 +25,18 @@ set -e
 grep -q 'bound-interface="lo"' "$work/baseline.log"
 grep -q 'android-default-installed=true control-dial-installed=false' "$work/baseline.log"
 grep -q 'RESULT normal=0 unsupported=1 android_dns=1 combined=1' "$work/baseline.log"
-patch --batch --fuzz=0 -p1 < "$fixtures/../../../engine/compat/android-legacy.patch"
+compat=$fixtures/../../../engine/compat
+patch --batch --fuzz=0 -p1 < "$compat/android-legacy.patch"
+patch --batch --fuzz=0 -p1 < "$compat/local-lan.patch"
+cp "$compat/kst_lan_linux.go" "$fixtures/kst_lan_linux_test.go" ipn/ipnlocal/
+cp "$compat/kst_probe_linux.go" "$fixtures/kst_probe_linux_test.go" wgengine/magicsock/
 CGO_ENABLED=0 "${GO:-go}" build -o "$work/candidate" ./cmd/kst-issue1
 "$work/run-isolated.sh" "$work/candidate" "$work/reject-strict" > "$work/candidate.log" 2>&1
 "${GO:-go}" test ./net/netmon ./net/netns ./net/dnscache ./feature/androiddns > "$work/upstream-tests.log" 2>&1
+CGO_ENABLED=0 "${GO:-go}" test -run '^TestKST' ./ipn/ipnlocal ./wgengine/magicsock
+CGO_ENABLED=0 "${GO:-go}" test -c -o "$work/disco-test" ./wgengine/magicsock
+(cd "$work" && unshare --user --map-root-user --net sh "$fixtures/probe-isolated.sh" "$work/disco-test") > "$work/isolated-disco.log" 2>&1
+echo 'PASS: isolated local and wrong-key discovery checks'
 printf 'PASS: upstream baseline fails; candidate passes actual Android adapter + routing matrix.\n'
 tail -1 "$work/candidate.log"
 cat "$work/upstream-tests.log"

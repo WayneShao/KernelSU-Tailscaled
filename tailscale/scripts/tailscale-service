@@ -28,6 +28,98 @@ migration_required() {
   }
 }
 
+write_lan_mode_file() {
+  local value="$1" temp check
+  case "$value" in auto | local | tailscale) ;; *) return 1 ;; esac
+  [ ! -L "$TS_DIR" ] && [ ! -L "$CONFIG_DIR" ] && [ ! -L "$CONFIG_DIR/lan-mode" ] || return 1
+  mkdir -p "$CONFIG_DIR" || return 1
+  chmod 0700 "$CONFIG_DIR" || return 1
+  temp=$(mktemp "$CONFIG_DIR/.lan-mode.XXXXXX") || return 1
+  if ! printf '%s\n' "$value" > "$temp"; then
+    rm -f "$temp"
+    return 1
+  fi
+  if ! chmod 0600 "$temp"; then
+    rm -f "$temp"
+    return 1
+  fi
+  check=
+  if ! IFS= read -r check < "$temp" || [ "$check" != "$value" ]; then
+    rm -f "$temp"
+    return 1
+  fi
+  if ! mv -f "$temp" "$CONFIG_DIR/lan-mode"; then
+    rm -f "$temp"
+    return 1
+  fi
+}
+
+lan_mode_command() {
+  local target="$1" previous previous_override=0 was_running=0
+  case "$target" in auto | local | tailscale) ;; *) echo 'Invalid LAN mode' >&2; return 2 ;; esac
+  if [ -L "$TS_DIR" ] || [ -L "$CONFIG_DIR" ] || [ -L "$CONFIG_DIR/module.conf" ] || [ -L "$CONFIG_DIR/lan-mode" ]; then
+    echo 'Configuration paths must not be symlinks' >&2
+    return 1
+  fi
+  if migration_required; then
+    echo 'Legacy identity requires explicit migration' >&2
+    return 1
+  fi
+  if ! load_config; then
+    log ERROR "$CONFIG_ERROR"
+    echo "$CONFIG_ERROR" >&2
+    return 1
+  fi
+  if [ "$MODE" != native ]; then
+    echo 'LAN mode requires native MODE' >&2
+    return 1
+  fi
+  previous=$LAN_MODE
+  if [ -e "$CONFIG_DIR/lan-mode" ]; then previous_override=1; fi
+  if [ "$previous" = "$target" ]; then
+    echo "LAN mode already $target"
+    return 0
+  fi
+  if [ "$(sed -n '1p' "$RUN_DIR/wanted" 2>/dev/null)" = 1 ] && ! module_disabled && daemon_running; then
+    was_running=1
+  fi
+  ensure_dirs || return 1
+  if ! write_lan_mode_file "$target"; then
+    log ERROR "Failed to save LAN mode $target"
+    echo 'Failed to save LAN mode' >&2
+    return 1
+  fi
+  if ! load_config || [ "$LAN_MODE" != "$target" ]; then
+    if [ "$previous_override" = 1 ]; then
+      write_lan_mode_file "$previous" || log ERROR 'Failed to restore previous LAN mode'
+    else
+      rm -f "$CONFIG_DIR/lan-mode" || log ERROR 'Failed to remove LAN mode override'
+    fi
+    log ERROR "LAN mode change to $target failed validation; restored $previous"
+    echo "LAN mode change to $target failed validation" >&2
+    return 1
+  fi
+  if [ "$was_running" = 1 ]; then
+    if ! runtime_restart >/dev/null; then
+      if [ "$previous_override" = 1 ]; then
+        write_lan_mode_file "$previous" || log ERROR 'Failed to restore previous LAN mode'
+      else
+        rm -f "$CONFIG_DIR/lan-mode" || log ERROR 'Failed to remove LAN mode override'
+      fi
+      if ! runtime_start >/dev/null; then
+        log ERROR "LAN mode change to $target failed; original state recovery failed"
+        echo "LAN mode change to $target failed; original state recovery failed" >&2
+        return 1
+      fi
+      log ERROR "LAN mode change to $target failed; restored $previous and resumed original state"
+      echo "LAN mode change to $target failed; restored $previous" >&2
+      return 1
+    fi
+  fi
+  log INFO "LAN mode set to $target"
+  echo "LAN mode set to $target"
+}
+
 runtime_start() {
   if module_disabled; then echo 'Tailscale module is disabled' >&2; return 1; fi
   if migration_required; then set_lifecycle migration-required; echo 'Legacy identity requires explicit migration' >&2; return 1; fi
@@ -48,9 +140,9 @@ runtime_start() {
   "$KST_SHELL" "$TUNNEL_SCRIPT" start 9>&9 || log WARN 'Data-plane helper startup failed'
   "$KST_SHELL" "$WEB_SCRIPT" start 9>&9 || log WARN 'Official web panel startup failed'
   if ! supervisor_health; then
-    (exec 9>&- 8>&-; unset KST_LOCK_HELD; trap '' HUP; exec "$KST_SHELL" "$SUPERVISOR_SCRIPT") </dev/null >/dev/null 2>&1 &
-    local pid=$!
-    if ! write_pid "$SUPERVISOR_PID" "$pid" "$SUPERVISOR_SCRIPT"; then
+    if ! spawn_background supervisor quiet /dev/null "$KST_SHELL" "$SUPERVISOR_SCRIPT" ||
+      ! record_background "$LAUNCHED_HANDOFF" "$SUPERVISOR_PID" "$SUPERVISOR_SCRIPT"; then
+      runtime_stop >/dev/null
       set_lifecycle failed
       echo 'Supervisor startup failed' >&2
       return 1
@@ -133,7 +225,11 @@ status_json() {
   [ -x "$TAILSCALED_BIN" ] || diagnostic bundle-missing error 'Runtime daemon executable is missing'
   module_version=$(version_of "$BUNDLE_DIR")
   engine_version=$(bounded "$KST_CLI_TIMEOUT" "$TAILSCALE_BIN" version 2>/dev/null | head -n 1 | redact)
-  printf '{"schemaVersion":2,"enabled":%s,"mode":"%s","lifecycle":"%s",' "$enabled" "$MODE" "$lifecycle"
+  printf '{"schemaVersion":2,"enabled":%s,"mode":"%s",' "$enabled" "$MODE"
+  if [ "$config_ok" = 1 ] && [ "$MODE" = native ]; then
+    printf '"lanMode":"%s",' "$LAN_MODE"
+  fi
+  printf '"lifecycle":"%s",' "$lifecycle"
   printf '"webListen":"%s",' "$(json_escape "$WEB_LISTEN")"
   printf '"moduleVersion":"%s","tailscaleVersion":"%s",' "$(json_escape "$module_version")" "$(json_escape "$engine_version")"
   printf '"components":{"supervisor":"%s","daemon":"%s","dataPlane":"%s","web":"%s"},' "$supervisor" "$daemon" "$DATA_PLANE" "$web"
@@ -164,5 +260,8 @@ case "$1" in
   logs) runtime_logs ;;
   diagnostics) status_json; runtime_logs ;;
   web-restart) with_control_lock web_restart ;;
-  *) echo 'usage: tailscale-service {enable|disable|toggle|start|stop|restart|status|status-json|logs|web-restart|diagnostics}' >&2; exit 2 ;;
+  lan-auto) with_control_lock lan_mode_command auto ;;
+  lan-local) with_control_lock lan_mode_command local ;;
+  lan-tailscale) with_control_lock lan_mode_command tailscale ;;
+  *) echo 'usage: tailscale-service {enable|disable|toggle|start|stop|restart|status|status-json|logs|web-restart|diagnostics|lan-auto|lan-local|lan-tailscale}' >&2; exit 2 ;;
 esac

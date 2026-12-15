@@ -16,3 +16,4 @@ files/tailscaled-* binary
 files/hev-socks5-tunnel-* binary
 tailscale/engine-policy text eol=lf
 *.patch text eol=lf -whitespace
+*.go text eol=lf

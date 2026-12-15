@@ -1,3 +1,15 @@
+v2.0.7
+
+- Resolve overlapping LAN and Tailscale subnets in native mode. Auto verifies
+  the subnet advertiser on the local link. WebUI also offers Local first and
+  Tailscale modes. Exit-node restrictions still apply.
+- Add Chinese and English WebUI options and a browser login fallback.
+- Keep background services independent of the manager and installer workspace.
+  Bound Action shutdown checks and avoid rewriting unchanged module metadata.
+- Enable the private Taildrop inbox. File pickup stays manual.
+- Bundle the Android compatibility engine 1.106.5-kst2 for ARM and ARM64.
+  Install over the existing module. Service restart may interrupt remote access.
+
 v2.0.6
 
 - Bundle Tailscale 1.106.5-kst1 for ARM and ARM64 with Android DNS and older

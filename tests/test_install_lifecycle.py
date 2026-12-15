@@ -90,6 +90,19 @@ class InstallLifecycleTests(unittest.TestCase):
     def active(self):
         return (self.state / "current").resolve()
 
+    def test_read_only_actions_do_not_refresh_module_description(self):
+        (self.module / 'scripts/status-summary.sh').write_text(
+            '#!/bin/sh\necho summary >> "$TS_DIR/summaries"\n')
+        self.manifest(self.module)
+        self.run_control('boot')
+        summaries = self.state / 'summaries'
+        summaries.unlink()
+        for action in ['status-json', 'logs', 'diagnostics', 'engine-status']:
+            self.run_control(action)
+        self.assertFalse(summaries.exists())
+        self.run_control('stop')
+        self.assertTrue(summaries.exists())
+
     def legacy_identity(self):
         self.legacy.mkdir()
         (self.legacy / "tailscaled.state").write_text('{"fixture":"identity"}\n')
@@ -316,7 +329,7 @@ class InstallLifecycleTests(unittest.TestCase):
         self.assertFalse((self.state / "tailscaled.state").exists())
 
     def test_real_zip_failed_activation_preserves_running_generation_and_view(self):
-        from tests.test_release_builder import ReleaseBuilderTests
+        from tests.test_release_builder import ReleaseBuilderTests, write_manifest
         self.run_control("boot")
         active_before = self.active()
         view_before = (self.module / "control.sh").read_bytes()
@@ -333,6 +346,7 @@ class InstallLifecycleTests(unittest.TestCase):
         for arch in ("arm", "arm64"):
             for name in ("tailscale", "tailscaled", "hev-socks5-tunnel-linux"):
                 (source / f"files/{name}-{arch}").write_text("#!/bin/sh\nexit 0\n")
+        write_manifest(source)
         result = builder.build(source, self.base / "packages")
         self.assertEqual(0, result.returncode, result.stderr)
         archive = next((self.base / "packages").glob("KernelSU-Tailscaled-v*.zip"))

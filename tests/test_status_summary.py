@@ -1,6 +1,7 @@
 import hashlib
 import os
 import shutil
+import socket
 import subprocess
 import tempfile
 import unittest
@@ -9,6 +10,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 CANONICAL = (ROOT / 'module.prop').read_text()
+VERSION_CODE = next(line for line in CANONICAL.splitlines() if line.startswith('versionCode='))
 HOOKS = ('control.sh', 'action.sh', 'service.sh', 'uninstall.sh')
 
 
@@ -52,13 +54,14 @@ class StatusSummaryMetadataTests(unittest.TestCase):
         (path / 'engine-version').write_text('v1.106.5\n')
         return path
 
-    def refresh(self, bundle=None):
+    def refresh(self, bundle=None, shell=('sh',), busybox=''):
         bundle = bundle or self.bundle
-        result = subprocess.run(['sh', str(bundle / 'scripts/status-summary.sh')],
+        result = subprocess.run([*shell, str(bundle / 'scripts/status-summary.sh')],
                                 env=dict(os.environ, MODDIR=str(self.mod), TS_DIR=str(self.state),
                                          BUNDLE_DIR=str(bundle), KST_STAGED_DIR=str(self.staged),
+                                         KST_BUSYBOX=busybox, KST_CLI_TIMEOUT='1',
                                          PATH=str(self.commands) + ':' + os.environ['PATH']),
-                                capture_output=True, text=True, timeout=10)
+                                capture_output=True, text=True, timeout=5)
         self.assertEqual(0, result.returncode, result.stderr)
         self.assertFalse(list(self.mod.glob('*module.prop.*')))
 
@@ -76,7 +79,7 @@ class StatusSummaryMetadataTests(unittest.TestCase):
     def test_repairs_missing_empty_truncated_or_malformed_identity(self):
         for text in (None, '', 'description=old\n', 'name=\nversion=Unknown\nauthor=Unknown\n',
                      CANONICAL.replace('KernelSU-Tailscaled\n', '   \n'), CANONICAL + 'author=Unknown\n',
-                     CANONICAL.replace('versionCode=20000019', 'versionCode=0'), CANONICAL + 'description=old\n'):
+                     CANONICAL.replace(VERSION_CODE, 'versionCode=0'), CANONICAL + 'description=old\n'):
             with self.subTest(text=text):
                 if text is None:
                     self.prop.unlink()
@@ -88,9 +91,47 @@ class StatusSummaryMetadataTests(unittest.TestCase):
     def test_same_summary_skips_replacement(self):
         self.refresh()
         self.assert_summary()
-        inode = self.prop.stat().st_ino
+        stat = self.prop.stat()
+        self.command('date', 'echo 13:00')
+        shells = [('sh',)]
+        if shutil.which('mksh'):
+            shells.append(('mksh',))
+        if shutil.which('busybox'):
+            shells.append(('busybox', 'sh'))
+        for shell in shells:
+            with self.subTest(shell=shell):
+                self.refresh(shell=shell)
+                self.assertEqual(stat.st_ino, self.prop.stat().st_ino)
+                self.assertEqual(stat.st_mtime_ns, self.prop.stat().st_mtime_ns)
+                self.assert_summary()
+        (self.state / 'run').mkdir()
+        (self.state / 'run/lifecycle').write_text('running\n')
         self.refresh()
-        self.assertEqual(inode, self.prop.stat().st_ino)
+        self.assertIn('[13:00 | service is running]', self.prop.read_text())
+
+    def test_same_description_cannot_mask_metadata_damage(self):
+        self.refresh()
+        self.prop.write_text(''.join(line for line in self.prop.read_text().splitlines(True)
+                                    if not line.startswith('author=')))
+        self.refresh()
+        self.assert_summary()
+
+    def test_ip_requires_success_and_is_bounded(self):
+        (self.state / 'run').mkdir()
+        (self.bundle / 'bin').mkdir()
+        cli = self.bundle / 'bin/tailscale'
+        with socket.socket(socket.AF_UNIX) as sock:
+            sock.bind(str(self.state / 'run/tailscaled.sock'))
+            for body, expected in [('echo 100.1.2.3; exit 1', 'not ready'),
+                                   ('echo 100.1.2.4; echo 100.1.2.5', '100.1.2.4'),
+                                   ('exec sleep 30', 'not ready')]:
+                cli.write_text('#!/bin/sh\n' + body + '\n')
+                cli.chmod(0o755)
+                for tool in ['', shutil.which('busybox')]:
+                    if tool is not None:
+                        with self.subTest(body=body, busybox=tool):
+                            self.refresh(busybox=tool)
+                            self.assertIn(f' | {expected} | UI ready', self.prop.read_text())
 
     def test_recovery_does_not_depend_on_engine_selection(self):
         scripts = self.bundle / 'tailscale/scripts'
@@ -109,7 +150,7 @@ class StatusSummaryMetadataTests(unittest.TestCase):
     def test_refuses_invalid_source_even_with_matching_hash(self):
         for prop in (CANONICAL + 'name=other\n', CANONICAL.replace('WayneShao; based on ryukora and ANASFANANI', 'Unknown'),
                      CANONICAL.replace('name=KernelSU-Tailscaled', 'name=   '), CANONICAL.replace('id=kernelsu-tailscaled', 'id=other'),
-                     CANONICAL.replace('versionCode=20000019', 'versionCode=0')):
+                     CANONICAL.replace(VERSION_CODE, 'versionCode=0')):
             with self.subTest(prop=prop):
                 bad = self.release(prop)
                 self.current.unlink()
@@ -135,7 +176,7 @@ class StatusSummaryMetadataTests(unittest.TestCase):
         self.assertEqual(CANONICAL, canonical.read_text())
 
     def test_different_active_version_and_stale_supervisor_are_skipped(self):
-        other = CANONICAL.replace('20000019', '20000020').replace('version=2.0.6', 'version=2.0.7')
+        other = CANONICAL.replace(VERSION_CODE, 'versionCode=29999999')
         self.prop.write_text(other)
         self.refresh()
         self.assertEqual(other, self.prop.read_text())

@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import re
+import sys
 import zipfile
 from pathlib import Path, PurePosixPath
 
@@ -33,13 +34,26 @@ TEXT_SUFFIXES = {
 }
 ARCHITECTURES = ("arm", "arm64")
 ZIP_TIMESTAMP = (1980, 1, 1, 0, 0, 0)
+SHA256 = re.compile(r"[0-9a-f]{64}")
+PAYLOAD_NAMES = (
+    "files/VERSION.txt",
+    "files/tailscale-arm",
+    "files/tailscale-arm64",
+    "files/tailscaled-arm",
+    "files/tailscaled-arm64",
+    "files/hev-socks5-tunnel-linux-arm",
+    "files/hev-socks5-tunnel-linux-arm64",
+)
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Build deterministic KernelSU-Tailscaled ZIP files")
     parser.add_argument("--source", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("--output", type=Path, default=Path("dist"))
-    parser.add_argument("--use-existing-binaries", action="store_true")
+    parser.add_argument(
+        "--use-existing-binaries", "--offline", action="store_true",
+        help="Build only from existing manifest-verified payload files (build-release.sh skips preparation)",
+    )
     return parser.parse_args()
 
 
@@ -91,7 +105,46 @@ def common_entries(source: Path) -> dict[str, bytes]:
     return entries
 
 
-def payload_entries(source: Path, architectures: tuple[str, ...]) -> dict[str, bytes]:
+def recorded_manifest(source: Path) -> dict[str, str]:
+    path = source / "files/manifest.sha256"
+    if path.is_symlink():
+        raise ValueError(f"symbolic link is not allowed: {path}")
+    if not path.is_file():
+        raise FileNotFoundError("missing binary manifest: files/manifest.sha256")
+    try:
+        lines = path.read_bytes().decode("ascii").splitlines()
+    except UnicodeDecodeError as error:
+        raise ValueError(f"invalid binary manifest encoding: {error}") from error
+    pins: dict[str, str] = {}
+    for line in lines:
+        digest, separator, name = line.partition("  ")
+        if not separator or not SHA256.fullmatch(digest) or not name or name in pins:
+            raise ValueError(f"invalid binary manifest line: {line}")
+        pins[name] = digest
+    if set(pins) != set(PAYLOAD_NAMES):
+        missing = sorted(set(PAYLOAD_NAMES) - set(pins))
+        extra = sorted(set(pins) - set(PAYLOAD_NAMES))
+        raise ValueError(f"files/manifest.sha256 must cover exactly the pinned payloads (missing={missing}, extra={extra})")
+    return pins
+
+
+def verified_payloads(source: Path) -> dict[str, bytes]:
+    pins = recorded_manifest(source)
+    payloads: dict[str, bytes] = {}
+    for name in PAYLOAD_NAMES:
+        path = source / name
+        if path.is_symlink():
+            raise ValueError(f"symbolic link is not allowed: {path}")
+        if not path.is_file():
+            raise FileNotFoundError(f"missing release payload: {name}")
+        data = normalized_bytes(path, name)
+        if hashlib.sha256(data).hexdigest() != pins[name]:
+            raise ValueError(f"SHA-256 mismatch: {name}")
+        payloads[name] = data
+    return payloads
+
+
+def payload_entries(binaries: dict[str, bytes], architectures: tuple[str, ...]) -> dict[str, bytes]:
     names = ["files/VERSION.txt"]
     for arch in architectures:
         names.extend(
@@ -101,17 +154,7 @@ def payload_entries(source: Path, architectures: tuple[str, ...]) -> dict[str, b
                 f"files/hev-socks5-tunnel-linux-{arch}",
             )
         )
-    payloads: dict[str, bytes] = {}
-    for name in names:
-        path = source / name
-        if path.is_symlink():
-            raise ValueError(f"symbolic link is not allowed: {path}")
-        if not path.is_file():
-            if name.startswith("files/hev-socks5-tunnel-"):
-                continue
-            raise FileNotFoundError(f"missing release payload: {name}")
-        payloads[name] = normalized_bytes(path, name)
-    return payloads
+    return {name: binaries[name] for name in names}
 
 
 def manifest(payloads: dict[str, bytes]) -> bytes:
@@ -133,9 +176,10 @@ def write_archive(path: Path, entries: dict[str, bytes]) -> None:
 
 def build(source: Path, output: Path) -> list[Path]:
     source = source.resolve()
-    output.mkdir(parents=True, exist_ok=True)
     version = module_version(source)
     common = common_entries(source)
+    binaries = verified_payloads(source)
+    output.mkdir(parents=True, exist_ok=True)
     variants = (
         ("all", ARCHITECTURES, f"KernelSU-Tailscaled-v{version}.zip"),
         ("arm", ("arm",), f"KernelSU-Tailscaled-arm-v{version}.zip"),
@@ -143,7 +187,7 @@ def build(source: Path, output: Path) -> list[Path]:
     )
     results = []
     for _, architectures, filename in variants:
-        payloads = payload_entries(source, architectures)
+        payloads = payload_entries(binaries, architectures)
         for arch in architectures:
             installed = {name: data for name, data in common.items() if not name.startswith("META-INF/") and name != "customize.sh"}
             installed["engine-version"] = payloads["files/VERSION.txt"]
@@ -162,7 +206,12 @@ def build(source: Path, output: Path) -> list[Path]:
 
 def main() -> int:
     args = parse_args()
-    for archive in build(args.source, args.output):
+    try:
+        archives = build(args.source, args.output)
+    except (OSError, ValueError) as error:
+        print(f"ERROR: {error}", file=sys.stderr)
+        return 1
+    for archive in archives:
         digest = hashlib.sha256(archive.read_bytes()).hexdigest()
         print(f"{digest}  {archive}")
     return 0

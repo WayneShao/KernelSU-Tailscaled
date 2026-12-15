@@ -13,7 +13,9 @@ body { margin: 0; min-width: 320px; min-height: 100vh; background: #f8f9fa; }
 
 #app { width: min(100%, 760px); min-height: 100vh; margin: 0 auto; padding: 24px 18px 40px; }
 
-header { padding: 4px 2px 16px; border-bottom: 1px solid #dadddf; }
+header { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; column-gap: 10px; padding: 4px 2px 16px; border-bottom: 1px solid #dadddf; }
+header > :not(.language-toggle) { grid-column: 1; }
+header > .language-toggle { grid-column: 2; grid-row: 1; justify-self: end; white-space: nowrap; font-size: 13px; font-weight: 600; }
 .eyebrow { margin: 0 0 6px; color: #616870; font-size: 12px; font-weight: 600; }
 h1 { margin: 0; overflow-wrap: anywhere; font-size: 22px; line-height: 1.3; letter-spacing: 0; }
 .device-name { margin: 8px 0 0; font-size: 15px; overflow-wrap: anywhere; }
@@ -38,6 +40,21 @@ dd, .component-value { min-width: 0; margin: 0; overflow-wrap: anywhere; text-al
 .diagnostic p { margin: 3px 0 0; font-size: 13px; line-height: 1.5; }
 .upstream-health { color: #936200; font-size: 13px; line-height: 1.5; }
 section > button { margin-top: 12px; }
+.login-guide { border-bottom: 0; padding-bottom: 4px; }
+.login-guide p { margin: 0; font-size: 13px; line-height: 1.55; overflow-wrap: anywhere; }
+.login-guide .panel-address { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; }
+.login-guide .panel-url { flex: 1 1 200px; min-width: 0; border: 1px solid #d5dcdd; border-radius: 6px; padding: 10px 12px; background: #fff; font: 13px/1.5 ui-monospace, SFMono-Regular, Consolas, monospace; overflow-wrap: anywhere; user-select: all; -webkit-user-select: all; }
+.login-guide .hint { margin-top: 8px; color: #596068; font-size: 12px; }
+.lan-settings .lan-label { display: block; margin-bottom: 6px; color: #637074; font-size: 13px; }
+.lan-controls { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: stretch; gap: 8px; }
+.lan-controls select { width: 100%; min-width: 0; min-height: 44px; border: 1px solid #bfc5ca; border-radius: 6px; padding: 9px 12px; color: #202326; background-color: #fff; font: inherit; font-size: 14px; }
+.lan-controls select:hover:not(:disabled) { border-color: #6989a6; }
+.lan-controls select:focus-visible { outline: 2px solid #3678ae; outline-offset: 3px; }
+.lan-controls select:disabled { cursor: default; opacity: .45; }
+.lan-controls > button { min-width: 96px; }
+.lan-hint { margin: 10px 0 0; color: #596068; font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.lan-hint[data-tone="warning"] { color: #936200; }
+.lan-hint[data-tone="unavailable"] { color: #a03d32; }
 
 nav { display: grid; gap: 8px; }
 .primary-actions { display: flex; padding: 14px 0 2px; }
@@ -59,6 +76,11 @@ button span { min-width: 0; overflow-wrap: anywhere; }
 pre { max-height: 62vh; margin: 20px 0 0; overflow: auto; border: 1px solid #d5dcdd; border-radius: 6px; padding: 14px; color: #d9e2e3; background: #202729; font: 12px/1.55 ui-monospace, SFMono-Regular, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
 .message { margin: 20px 2px 0; color: #566266; line-height: 1.55; overflow-wrap: anywhere; }
 
+@media (max-width: 420px) {
+  .lan-controls { grid-template-columns: minmax(0, 1fr); }
+  .lan-controls > button { width: 100%; }
+}
+
 @media (min-width: 560px) {
   #app { padding-inline: 28px; }
   .primary-actions > button:not(.icon-button) { flex: 0 0 160px; }
@@ -73,6 +95,12 @@ pre { max-height: 62vh; margin: 20px 0 0; overflow: auto; border: 1px solid #d5d
   button:hover:not(:disabled) { background: #30373d; border-color: #7898b7; }
   button:active { background: #303a3c; }
   pre { border-color: #465356; background: #0e1213; }
+  .login-guide .panel-url { border-color: #465356; background: #202427; }
+  .login-guide .hint, .lan-settings .lan-label, .lan-hint { color: #a6adb3; }
+  .lan-controls select { color: #e9eaeb; border-color: #4e555b; background-color: #26292c; }
+  .lan-controls select:hover:not(:disabled) { border-color: #7898b7; }
+  .lan-hint[data-tone="warning"] { color: #e0b453; }
+  .lan-hint[data-tone="unavailable"] { color: #ef9494; }
   .component-row[data-state="running"] .component-value, .backend-state[data-lifecycle="running"] { color: #55c49a; }
   .component-row[data-state="unknown"] .component-value, .backend-state[data-lifecycle="degraded"], .backend-state[data-lifecycle="migration-required"], .upstream-health { color: #e0b453; }
   .component-row[data-state="stopped"] .component-value, .backend-state[data-lifecycle="failed"], .notice[role="alert"] { color: #ef9494; }

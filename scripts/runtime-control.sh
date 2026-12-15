@@ -70,7 +70,7 @@ kst_dispatch() {
       rm -f "$TS_DIR/migration-awaiting-enable"
       kst_runtime "$(kst_current)" "$1"
       ;;
-    stop|disable|status|status-json|logs|diagnostics|web-restart)
+    stop|disable|status|status-json|logs|diagnostics|web-restart|lan-auto|lan-local|lan-tailscale)
       selected=$(kst_current) || return 1
       [ -n "$selected" ] || selected=$BUNDLE_DIR
       kst_runtime "$selected" "$1"
@@ -82,5 +82,8 @@ kst_dispatch() {
 [ "$#" -eq 1 ] || { kst_error one-command-required; exit 2; }
 with_control_lock kst_dispatch "$1"
 result=$?
-sh "$BUNDLE_DIR/scripts/status-summary.sh" >/dev/null 2>&1 || true
+case "$1" in
+  boot|start|enable|stop|disable|restart|toggle|apply-staged|migrate-legacy|engine-apply|engine-recover|web-restart|lan-auto|lan-local|lan-tailscale)
+    sh "$BUNDLE_DIR/scripts/status-summary.sh" >/dev/null 2>&1 || true ;;
+esac
 exit "$result"

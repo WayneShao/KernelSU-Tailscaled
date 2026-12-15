@@ -1,9 +1,14 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { exec } from "kernelsu";
 import { commandFor, runAction } from "./api";
+import { setLanguage } from "./i18n";
 
 vi.mock("kernelsu", () => ({ exec: vi.fn() }));
-afterEach(() => vi.useRealTimers());
+beforeEach(() => setLanguage("zh-CN"));
+afterEach(() => {
+  vi.useRealTimers();
+  setLanguage("zh-CN");
+});
 
 describe("commandFor", () => {
   it.each([
@@ -17,16 +22,40 @@ describe("commandFor", () => {
     "migration-status",
     "migrate-legacy",
     "apply-staged",
+    "engine-status",
+    "engine-check",
+    "engine-prepare",
+    "engine-apply",
+    "lan-auto",
+    "lan-local",
+    "lan-tailscale",
   ] as const)("maps the fixed %s action", (action) => {
     expect(commandFor(action)).toMatch(new RegExp(`^/data/adb/ksu/bin/busybox timeout -s KILL \\d+ sh /data/adb/modules/kernelsu-tailscaled/control.sh ${action}$`));
   });
 
   it("rejects a raw shell action", () => {
-    expect(() => commandFor("status-json; id" as never)).toThrow("Unsupported action");
+    expect(() => commandFor("status-json; id" as never)).toThrow("不支持的操作");
+  });
+  it("rejects raw actions in English without widening the allowlist", () => {
+    setLanguage("en");
+    expect(() => commandFor("lan-local; id" as never)).toThrow("Unsupported action");
   });
   it("reserves time for a contended runtime lock and startup", () => {
     expect(commandFor("restart")).toContain("KILL 85 ");
+    expect(commandFor("lan-local")).toContain("KILL 85 ");
     expect(commandFor("status-json")).toContain("KILL 35 ");
+  });
+
+  it("localizes timeout errors when English is selected", async () => {
+    setLanguage("en");
+    expect(() => commandFor("status-json", 1_000)).toThrow("Operation timed out. Refresh status to check the result.");
+    vi.useFakeTimers();
+    vi.mocked(exec).mockReturnValue(new Promise(() => {}));
+    const pending = expect(runAction("status-json", 4_000)).rejects.toThrow(
+      "Operation timed out (4s). Refresh status to check the result.",
+    );
+    await vi.advanceTimersByTimeAsync(4_000);
+    await pending;
   });
 
   it("has a real deadline when the KernelSU callback never arrives", async () => {

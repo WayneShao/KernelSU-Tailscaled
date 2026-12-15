@@ -54,18 +54,24 @@ daemon_start() {
   rm -f "$SOCKET_FILE"
   local tun="$TUN_NAME" deadline
   [ "$MODE" = userspace ] && tun=userspace-networking
+  unset KST_LOCAL_LAN_TUN KST_LAN_MODE
+  if [ "$MODE" = native ]; then
+    case "$LAN_MODE" in
+      auto | local)
+        export KST_LOCAL_LAN_TUN="$TUN_NAME"
+        export KST_LAN_MODE="$LAN_MODE"
+        ;;
+    esac
+  fi
   if [ -n "$CONTROL_PROXY" ]; then
     export HTTP_PROXY="$CONTROL_PROXY" HTTPS_PROXY="$CONTROL_PROXY" NO_PROXY="127.0.0.1,localhost"
   else
     unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
   fi
-  if [ "$MODE" = userspace ]; then
-    launch_logged tailscaled "$DAEMON_PID" "$TAILSCALED_BIN" "--socket=$SOCKET_FILE" "$TAILSCALED_BIN" \
-      --tun="$tun" --socks5-server="$SOCKS_LISTEN" --state="$STATE_FILE" --socket="$SOCKET_FILE" --port="$TAILSCALE_PORT" --no-logs-no-support || return 1
-  else
-    launch_logged tailscaled "$DAEMON_PID" "$TAILSCALED_BIN" "--socket=$SOCKET_FILE" "$TAILSCALED_BIN" \
-      --tun="$tun" --state="$STATE_FILE" --socket="$SOCKET_FILE" --port="$TAILSCALE_PORT" --no-logs-no-support || return 1
-  fi
+  # The state file alone doesn't give Taildrop a root in a nonstandard directory.
+  set -- --tun="$tun" --state="$STATE_FILE" --statedir="$TS_DIR" --socket="$SOCKET_FILE" --port="$TAILSCALE_PORT" --no-logs-no-support
+  if [ "$MODE" = userspace ]; then set -- "$@" --socks5-server="$SOCKS_LISTEN"; fi
+  launch_logged tailscaled "$DAEMON_PID" "$TAILSCALED_BIN" "--socket=$SOCKET_FILE" "$TAILSCALED_BIN" "$@" || return 1
   deadline=$(($(date +%s) + KST_START_TIMEOUT))
   while [ "$(date +%s)" -lt "$deadline" ]; do
     if daemon_health; then

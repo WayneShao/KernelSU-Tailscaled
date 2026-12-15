@@ -1,10 +1,16 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import needsLogin from "./fixtures/needs-login.json";
 import running from "./fixtures/running.json";
 import stopped from "./fixtures/stopped.json";
 import degraded from "./fixtures/degraded.json";
 import migration from "./fixtures/migration-required.json";
+import { setLanguage } from "./i18n";
 import { parseRuntimeStatus } from "./model";
+
+const INVALID_STATUS = "运行状态数据格式错误";
+
+beforeEach(() => setLanguage("zh-CN"));
+afterEach(() => setLanguage("zh-CN"));
 
 describe("parseRuntimeStatus", () => {
   it("uses a validated custom loopback panel endpoint", () => {
@@ -24,6 +30,7 @@ describe("parseRuntimeStatus", () => {
       acceptRoutes: false,
       acceptDNS: false,
       exitNode: null,
+      exitNodeAllowLanAccess: null,
       schemaVersion: 2,
       lifecycle: "running",
       moduleVersion: "2.0.0-beta.1",
@@ -59,7 +66,7 @@ describe("parseRuntimeStatus", () => {
 
   it("rejects trailing output after the JSON document", () => {
     expect(() => parseRuntimeStatus(`${JSON.stringify(running)}\nnoise`)).toThrow(
-      "Invalid runtime status",
+      INVALID_STATUS,
     );
   });
 
@@ -68,15 +75,35 @@ describe("parseRuntimeStatus", () => {
     invalid.components.web = "unhealthy";
 
     expect(() => parseRuntimeStatus(JSON.stringify(invalid))).toThrow(
-      "Invalid runtime status",
+      INVALID_STATUS,
     );
+  });
+
+  it("localizes validation errors when English is selected", () => {
+    setLanguage("en");
+    expect(() => parseRuntimeStatus("not json")).toThrow("Invalid runtime status");
   });
   it("preserves lifecycle, unknown health, diagnostics and effective preferences", () => {
     expect(parseRuntimeStatus(JSON.stringify(degraded))).toMatchObject({
       lifecycle: "degraded", backendState: "Running", health: ["DNS server is unreachable"],
       components: { dataPlane: "unknown", web: "stopped" }, acceptRoutes: true,
-      acceptDNS: true, exitNode: "exit-node-id", runtime: degraded.runtime, diagnostics: degraded.diagnostics,
+      acceptDNS: true, exitNode: "exit-node-id", exitNodeAllowLanAccess: null, runtime: degraded.runtime, diagnostics: degraded.diagnostics,
     });
+  });
+
+  it("parses ExitNodeAllowLANAccess only when the backend explicitly reports it", () => {
+    const withPrefs = (prefs: Record<string, unknown>) => ({ ...running, prefs: { ...running.prefs, ...prefs } });
+    const allowed = parseRuntimeStatus(JSON.stringify(withPrefs({ ExitNodeID: "exit-node-id", ExitNodeAllowLANAccess: true })));
+    expect(allowed.exitNode).toBe("exit-node-id");
+    expect(allowed.exitNodeAllowLanAccess).toBe(true);
+
+    const denied = parseRuntimeStatus(JSON.stringify(withPrefs({ ExitNodeID: "exit-node-id", ExitNodeAllowLANAccess: false })));
+    expect(denied.exitNodeAllowLanAccess).toBe(false);
+
+    const missing = parseRuntimeStatus(JSON.stringify(withPrefs({ ExitNodeID: "exit-node-id" })));
+    expect(missing.exitNodeAllowLanAccess).toBeNull();
+    expect(parseRuntimeStatus(JSON.stringify(running)).exitNodeAllowLanAccess).toBeNull();
+    expect(() => parseRuntimeStatus(JSON.stringify(withPrefs({ ExitNodeAllowLANAccess: "true" })))).toThrow(INVALID_STATUS);
   });
 
   it("keeps migration intent distinct from running and permits absent runtime metadata", () => {
@@ -96,6 +123,20 @@ describe("parseRuntimeStatus", () => {
     { diagnostics: [{ code: "x", severity: "fatal", message: "bad" }] },
     { tailscale: { BackendState: "Running", Health: [42] } },
   ])("rejects malformed schema fields: %j", (change) => {
-    expect(() => parseRuntimeStatus(JSON.stringify({ ...running, ...change }))).toThrow("Invalid runtime status");
+    expect(() => parseRuntimeStatus(JSON.stringify({ ...running, ...change }))).toThrow(INVALID_STATUS);
+  });
+});
+
+describe("LAN routing mode", () => {
+  it.each(["auto", "local", "tailscale"] as const)("parses the optional %s mode", (lanMode) => {
+    expect(parseRuntimeStatus(JSON.stringify({ ...running, lanMode })).lanMode).toBe(lanMode);
+  });
+
+  it("leaves LAN mode absent when the backend does not report it", () => {
+    expect(parseRuntimeStatus(JSON.stringify(running)).lanMode).toBeUndefined();
+  });
+
+  it.each([["smart"], [null], [1], [""]])("rejects an unknown LAN mode value %j", (lanMode) => {
+    expect(() => parseRuntimeStatus(JSON.stringify({ ...running, lanMode }))).toThrow(INVALID_STATUS);
   });
 });

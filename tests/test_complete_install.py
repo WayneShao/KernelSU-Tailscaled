@@ -62,6 +62,7 @@ class CompleteInstallTests(unittest.TestCase):
 
     def build(self, name):
         output = self.base / name
+        test_release_builder.write_manifest(self.source)
         built = self.builder.build(self.source, output)
         self.assertEqual(0, built.returncode, built.stdout + built.stderr)
         return next(output.glob("KernelSU-Tailscaled-v*.zip"))

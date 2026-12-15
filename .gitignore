@@ -1,6 +1,9 @@
 .superpowers/
 .device-tests/
 .tailscale-downloads/
+files/tailscale-*
+files/tailscaled-*
+files/hev-socks5-tunnel-*
 dist/
 __pycache__/
 *.py[cod]

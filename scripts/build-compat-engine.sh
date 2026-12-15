@@ -14,7 +14,10 @@ work=$(mktemp -d "$output/build.XXXXXX")
 tar -xzf "$archive" -C "$work"
 cd "$work/tailscale-1.106.5"
 patch --batch --fuzz=0 -p1 < "$root/engine/compat/android-legacy.patch"
-flags='-s -w -buildid= -X tailscale.com/version.shortStamp=1.106.5-kst1 -X tailscale.com/version.longStamp=1.106.5-kst1 -X tailscale.com/version.gitCommitStamp=9427c4b5d01e9f0374794cfa58dd3afd987f617a'
+patch --batch --fuzz=0 -p1 < "$root/engine/compat/local-lan.patch"
+cp "$root/engine/compat/kst_lan_linux.go" ipn/ipnlocal/
+cp "$root/engine/compat/kst_probe_linux.go" wgengine/magicsock/
+flags='-s -w -buildid= -X tailscale.com/version.shortStamp=1.106.5-kst2 -X tailscale.com/version.longStamp=1.106.5-kst2 -X tailscale.com/version.gitCommitStamp=9427c4b5d01e9f0374794cfa58dd3afd987f617a'
 for arch in arm arm64; do
   for name in tailscale tailscaled; do
     CGO_ENABLED=0 GOOS=linux GOARCH="$arch" GOARM=7 "$go" build -trimpath -buildvcs=false -ldflags="$flags" -o "$output/$name-$arch" "./cmd/$name"

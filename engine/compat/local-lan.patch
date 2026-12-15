@@ -1,0 +1,144 @@
+--- a/ipn/ipnlocal/local.go
++++ b/ipn/ipnlocal/local.go
+@@ -392,5 +392,6 @@
+ 	egg               bool
+ 	interfaceState    *netmon.State      // latest network interface state or nil
++	kstLAN            kstLANState        // guarded by b.mu
+ 	peerAPIServer     *peerAPIServer     // or nil
+ 	peerAPIListeners  []*peerAPIListener // TODO(nickkhyl): move to nodeBackend
+ 	loginFlags        controlclient.LoginFlags
+@@ -1124,6 +1125,9 @@
+ 		return
+ 	}
+ 	b.state = state
++	if state != ipn.Running && state != ipn.Starting {
++		b.kstLAN.reset()
++	}
+ 	for _, f := range b.extHost.Hooks().BackendStateChange {
+ 		f(state)
+ 	}
+@@ -1257,6 +1261,11 @@
+ 	}
+ 
+ 	var needReconfig bool
++	// Android can lose Wi-Fi before it has a viable replacement default route.
++	if kstLANEnabled(prefs) && (delta.InterfaceIPsChanged || delta.DefaultInterfaceChanged || delta.TimeJumped() || delta.KSTLinkChanged) {
++		b.kstLAN.reset()
++		needReconfig = true
++	}
+ 	// If the network changed and we're using an exit node and allowing LAN access, we may need to reconfigure.
+ 	if delta.RebindLikelyRequired && prefs.ExitNodeID() != "" && prefs.ExitNodeAllowLANAccess() {
+ 		b.logf("linkChange: in state %v; updating LAN routes", b.state)
+@@ -2641,6 +2650,14 @@
+ 			metricNetmapDeltaPeerRemoved.Add(1)
+ 			removeIDs.Add(m.NodeIDBeingMutated())
+ 		default:
++			// An endpoint-only delta can add or remove the local candidate
++			// without changing the peer's advertised routes.
++			if _, ok := m.(netmap.NodeMutationEndpoints); ok && kstLANEnabled(b.pm.CurrentPrefs()) {
++				peer, known := cn.PeerByID(m.NodeIDBeingMutated())
++				if known && peer.PrimaryRoutes().Len() != 0 {
++					needsAuthReconfig = true
++				}
++			}
+ 			metricNetmapDeltaPeerPatched.Add(1)
+ 			updateIDs.Add(m.NodeIDBeingMutated())
+ 		}
+@@ -6968,6 +6985,8 @@
+ 		RemoveCGNATDropRule: nm.HasCap(nodecap.DisableLinuxCGNATDropRule),
+ 	}
+ 
++	rs.Routes = b.kstSubnetRoutesLocked(rs.Routes, prefs)
++
+ 	if buildfeatures.HasSynology && distro.Get() == distro.Synology {
+ 		// Issue 1995: we don't use iptables on Synology.
+ 		rs.NetfilterMode = preftype.NetfilterOff
+--- a/net/netmon/netmon.go
++++ b/net/netmon/netmon.go
+@@ -84,6 +84,7 @@
+ 	mu           syncs.Mutex // guards all following fields
+ 	cbs          set.HandleSet[ChangeFunc]
+ 	ifState      *State
++	kstLinkChanged bool // preserve network changes coalesced into equal snapshots
+ 	gwValid      bool       // whether gw and gwSelfIP are valid
+ 	gw           netip.Addr // our gateway's IP
+ 	gwSelfIP     netip.Addr // our own IP address (that corresponds to gw)
+@@ -124,6 +125,7 @@
+ 	// Computed Fields
+ 
+ 	DefaultInterfaceChanged     bool // whether default route interface changed
++	KSTLinkChanged              bool // LAN address or route replaced between snapshots
+ 	IsLessExpensive             bool // whether new state's default interface is less expensive than old.
+ 	HasPACOrProxyConfigChanged  bool // whether PAC/HTTP proxy config changed
+ 	InterfaceIPsChanged         bool // whether any interface IPs changed in a meaningful way
+@@ -604,6 +606,11 @@
+ 		if msg.ignore() {
+ 			continue
+ 		}
++		if _, ok := msg.(kstLANChange); ok {
++			m.mu.Lock()
++			m.kstLinkChanged = true
++			m.mu.Unlock()
++		}
+ 		m.Poll()
+ 	}
+ }
+@@ -654,7 +661,7 @@
+ 	defer m.mu.Unlock()
+ 	oldState := m.ifState
+ 	timeJumped := shouldMonitorTimeJump && m.checkWallTimeAdvanceLocked()
+-	if !timeJumped && !forceCallbacks && oldState.Equal(newState) {
++	if !m.kstLinkChanged && !timeJumped && !forceCallbacks && oldState.Equal(newState) {
+ 		// Exactly equal. Nothing to do.
+ 		metricChangeEq.Add(1)
+ 		return
+@@ -666,6 +673,8 @@
+ 		return
+ 	}
+ 
++	delta.KSTLinkChanged = m.kstLinkChanged
++	m.kstLinkChanged = false
+ 	if delta.RebindLikelyRequired {
+ 		m.gwValid = false
+ 	}
+--- a/net/netmon/netmon_linux.go
++++ b/net/netmon/netmon_linux.go
+@@ -9,6 +9,7 @@
+ import (
+ 	"net"
+ 	"net/netip"
++	"os"
+ 	"time"
+ 
+ 	"github.com/jsimonetti/rtnetlink"
+@@ -28,6 +29,8 @@
+ 
+ func (unspecifiedMessage) ignore() bool { return false }
+ 
++type kstLANChange struct{ unspecifiedMessage }
++
+ // RuleDeleted reports that one of Tailscale's policy routing rules
+ // was deleted.
+ type RuleDeleted struct {
+@@ -160,6 +163,9 @@
+ 			}
+ 		}
+ 
++		if os.Getenv("KST_LOCAL_LAN_TUN") != "" && nip.IsPrivate() && !tsaddr.IsTailscaleIP(nip) {
++			return kstLANChange{}, nil
++		}
+ 		nam := &newAddrMessage{
+ 			IfIndex: rmsg.Index,
+ 			Addr:    nip,
+@@ -208,6 +214,11 @@
+ 				condNetAddrPrefix(src), condNetAddrPrefix(dst), condNetAddrIP(gw),
+ 				rmsg.Attributes.OutIface, rmsg.Attributes.Table)
+ 		}
++		if os.Getenv("KST_LOCAL_LAN_TUN") != "" && rmsg.Table != tsTable && rmsg.Attributes.Table != tsTable &&
++			((rmsg.DstLength == 0 && gw.IsValid()) || (rmsg.Table == unix.RT_TABLE_MAIN && dst.Addr().IsPrivate())) {
++			return kstLANChange{}, nil
++		}
++
+ 		if msg.Header.Type == unix.RTM_DELROUTE {
+ 			// Just logging it for now.
+ 			// (Debugging https://github.com/tailscale/tailscale/issues/643)

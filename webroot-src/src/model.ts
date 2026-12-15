@@ -1,6 +1,10 @@
+import { LocalizedError } from "./i18n";
+
 export type ComponentState = "running" | "stopped" | "unknown";
 const LIFECYCLES = ["disabled", "stopped", "starting", "running", "degraded", "failed", "migration-required"] as const;
 export type Lifecycle = typeof LIFECYCLES[number];
+export const LAN_MODES = ["auto", "local", "tailscale"] as const;
+export type LanMode = typeof LAN_MODES[number];
 
 export interface Diagnostic {
   code: string;
@@ -20,6 +24,7 @@ export interface RuntimeStatus {
   enabled: boolean;
   lifecycle: Lifecycle;
   mode: "native" | "userspace";
+  lanMode?: LanMode;
   panelURL: string;
   hostname: string | null;
   backendState: string;
@@ -27,6 +32,7 @@ export interface RuntimeStatus {
   acceptRoutes: boolean | null;
   acceptDNS: boolean | null;
   exitNode: string | null;
+  exitNodeAllowLanAccess: boolean | null;
   moduleVersion: string;
   tailscaleVersion: string;
   components: RuntimeComponents;
@@ -127,6 +133,7 @@ export function parseRuntimeStatus(input: string): RuntimeStatus {
     let acceptRoutes: boolean | null = null;
     let acceptDNS: boolean | null = null;
     let exitNode: string | null = null;
+    let exitNodeAllowLanAccess: boolean | null = null;
     if (raw.prefs !== null) {
       if (!isObject(raw.prefs) || typeof raw.prefs.RouteAll !== "boolean" || typeof raw.prefs.CorpDNS !== "boolean") {
         throw new Error("Invalid runtime status");
@@ -138,17 +145,31 @@ export function parseRuntimeStatus(input: string): RuntimeStatus {
         throw new Error("Invalid runtime status");
       }
       exitNode = exitNodeID || null;
+      const allowLanAccess = raw.prefs.ExitNodeAllowLANAccess;
+      if (allowLanAccess !== undefined && typeof allowLanAccess !== "boolean") {
+        throw new Error("Invalid runtime status");
+      }
+      exitNodeAllowLanAccess = allowLanAccess ?? null;
     }
 
     const webListen = raw.webListen ?? "127.0.0.1:8088";
     if (typeof webListen !== "string" || !/^127\.0\.0\.1:[1-9][0-9]{0,4}$/.test(webListen) || Number(webListen.split(":")[1]) > 65535) {
       throw new Error("Invalid runtime status");
     }
+
+    let lanMode: LanMode | undefined;
+    if (raw.lanMode !== undefined) {
+      if (!LAN_MODES.includes(raw.lanMode as LanMode)) {
+        throw new Error("Invalid runtime status");
+      }
+      lanMode = raw.lanMode as LanMode;
+    }
     return {
       schemaVersion: 2,
       enabled: raw.enabled,
       lifecycle,
       mode,
+      ...(lanMode === undefined ? {} : { lanMode }),
       panelURL: `http://${webListen}/`,
       hostname,
       backendState,
@@ -156,6 +177,7 @@ export function parseRuntimeStatus(input: string): RuntimeStatus {
       acceptRoutes,
       acceptDNS,
       exitNode,
+      exitNodeAllowLanAccess,
       moduleVersion: requireString(raw, "moduleVersion"),
       tailscaleVersion: requireString(raw, "tailscaleVersion"),
       components,
@@ -164,6 +186,6 @@ export function parseRuntimeStatus(input: string): RuntimeStatus {
       health,
     };
   } catch {
-    throw new Error("Invalid runtime status");
+    throw new LocalizedError("invalidRuntimeStatus");
   }
 }

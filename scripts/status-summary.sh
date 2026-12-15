@@ -29,7 +29,7 @@ identity() {
 }
 
 # The immutable generation was verified at install time. Check just its
-# manifest and module.prop here, without hashing both engines every five seconds.
+# manifest and module.prop here, without hashing both engines on each refresh.
 [ "$BUNDLE_DIR" = "$(kst_current)" ] || exit 0
 regular "$canonical" && regular "$manifest" || exit 0
 release=$(identity "$canonical") || exit 0
@@ -79,6 +79,16 @@ sanitize() {
   printf '%s' "$1" | tr '\r\n|' '   ' | cut -c 1-48
 }
 
+query_ip() (
+  exec 9>&- 8>&-
+  unset KST_LOCK_HELD
+  set -- -s KILL "${KST_CLI_TIMEOUT:-3}" "$cli" --socket="$TS_DIR/run/tailscaled.sock" ip -4
+  if [ -x "${KST_BUSYBOX:-/data/adb/ksu/bin/busybox}" ]; then
+    exec "${KST_BUSYBOX:-/data/adb/ksu/bin/busybox}" timeout "$@"
+  fi
+  exec timeout "$@"
+)
+
 summary() {
   ENGINE_DIR=$BUNDLE_DIR
   if [ -f "$BUNDLE_DIR/tailscale/scripts/engine-lib.sh" ]; then
@@ -96,15 +106,29 @@ summary() {
   esac
   ip='not ready'
   cli="$ENGINE_DIR/bin/tailscale"
-  if [ -x "$cli" ] && [ -S "$TS_DIR/run/tailscaled.sock" ]; then
-    candidate=$(timeout -s KILL "${KST_CLI_TIMEOUT:-3}" "$cli" --socket="$TS_DIR/run/tailscaled.sock" ip -4 2>/dev/null | head -n 1)
-    case "$candidate" in [0-9]*.[0-9]*.[0-9]*.[0-9]*) ip=$candidate ;; esac
+  if [ -x "$cli" ] && [ -S "$TS_DIR/run/tailscaled.sock" ] && candidate=$(query_ip 2>/dev/null); then
+    candidate=${candidate%%'
+'*}
+    case "$candidate" in *[!0-9.]*) ;; [0-9]*.[0-9]*.[0-9]*.[0-9]*) ip=$candidate ;; esac
   fi
   ui='UI unavailable'
   [ -S "$TS_DIR/run/tailscaled.sock" ] && ui='UI ready'
-  description="[$(date '+%H:%M') | $(sanitize "$state")] Tailscale($(sanitize "$version")) | $(sanitize "$ip") | $ui"
-  export description
-  kst_awk '/^description=/ { print "description=" ENVIRON["description"]; next } { print }' "$canonical"
+  description=" | $(sanitize "$state")] Tailscale($(sanitize "$version")) | $(sanitize "$ip") | $ui"
+  stamp=$(date '+%H:%M') || return 1
+  # Only reuse the clock when the payload matches. The entire file is still
+  # rendered from the verified release and compared, including its identity.
+  set -- "$canonical"
+  if [ -n "$active" ]; then set -- "$live" "$canonical"; fi
+  export description stamp
+  kst_awk '
+    BEGIN { stamp=ENVIRON["stamp"]; body=ENVIRON["description"] }
+    FILENAME != ARGV[ARGC-1] {
+      if (/^description=\[[0-2][0-9]:[0-5][0-9] / && substr($0,19)==body) stamp=substr($0,14,5)
+      next
+    }
+    /^description=/ { print "description=[" stamp body; next }
+    { print }
+  ' "$@"
 }
 
 if [ "$mode" = static ] || ! content=$(summary); then

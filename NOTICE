@@ -13,7 +13,7 @@ Tailscale and tailscaled binaries are distributed under the BSD 3-Clause
 license by Tailscale Inc and contributors. hev-socks5-tunnel is distributed
 under the BSD 3-Clause license by its respective authors. See LICENSE.
 
-This release bundles a modified Tailscale 1.106.5 engine (1.106.5-kst1),
+This release bundles a modified Tailscale 1.106.5 engine (1.106.5-kst2),
 built by this project, not an official Tailscale binary release. The patch
 and pinned source/build instructions are in engine/compat and
 scripts/build-compat-engine.sh in the source repository. The upstream

@@ -4,5 +4,5 @@
   "sourceUrl": "https://codeload.github.com/tailscale/tailscale/tar.gz/refs/tags/v1.106.5",
   "sourceSha256": "bd66c6e2f1ab47b34c648d701ec3c3e0c47ac18dbaf2d49182328c7bee08f450",
   "goVersion": "go1.27.5",
-  "buildVersion": "1.106.5-kst1"
+  "buildVersion": "1.106.5-kst2"
 }
